@@ -1,6 +1,12 @@
 .zip
 data/*.csv
 
+# agents
+.opencode/
+
+# hpc skill due to uni confidentiality
+.agents/skills/mbzuai-hpc-guide
+
 # macos
 .DS_Store
 

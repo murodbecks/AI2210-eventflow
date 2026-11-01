@@ -1,32 +1,41 @@
 # AI2210-eventflow
 
-*EventFow* is a task to modeling future events from mestamped operational histories from a collection of simulated systems. It is done as a `group project` in `AI2210 - Deep Learning & Neural Networks` course at MBZUAI.
+*EventFlow* is a task of modeling future events from timestamped operational histories in a collection of simulated systems. It is done as a `group project` in `AI2210 - Deep Learning & Neural Networks` course at MBZUAI.
 
-More info can be found from in [the project description](assets/project_description.pdf).
+More info can be found in [the project description](assets/project_description.pdf).
 
 ## Setup and installation
 
-To run our scripts, you need to have python >3.10 and pip.
+We use `uv` to manage the Python environment and dependencies. If you don't have it yet, [install](https://docs.astral.sh/uv/getting-started/installation/) it first.
 
 1. **Clone the repository:**
-  ```bash
-  git clone git@github.com:murodbecks/AI2210-eventflow.git
-  cd AI2210-eventflow
-  ```
+   ```bash
+   git clone git@github.com:murodbecks/AI2210-eventflow.git
+   cd AI2210-eventflow
+   ```
 
 2. Download [the dataset](https://mbzuaiac-my.sharepoint.com/:f:/g/personal/konstantinos_d_mbzuai_ac_ae/IgB4mx6Va357R4ltIqNVgh-yARcp6xpI5hp_QqfvKQUez8M?e=ScFaPl) to `data/` directory.
 
-3. **Create and activate a virtual environment (optional but recommended):**
+3. **Sync the environment:**
+   This creates `.venv`, installs all locked dependencies (including the dev tools), and installs the `eventflow` package itself in editable mode.
    ```bash
-   python -m venv venv
-   source venv/bin/activate  # On Windows, use `venv\Scripts\activate`
+   uv sync
    ```
 
-4444. **Install the project in editable mode:**
-   This command installs any dependencies and makes the `eventflow` helper functions available to call anywhere from your machine.
+4. **Run things:**
+   Prefix commands with `uv run` to use the project environment — no need to activate anything manually:
    ```bash
-   pip install -e .
+   uv run python scripts/your_script.py
+   uv run jupyter lab
    ```
+   If you prefer activating the venv the classic way: `source .venv/bin/activate`.
+
+### Day-to-day uv commands
+
+- Add a dependency: `uv add <package>`
+- Add a dev-only dependency: `uv add --dev <package>`
+- Update everything to the latest allowed versions: `uv sync --upgrade`
+- Lint/format: `uv run ruff check .` / `uv run ruff format .`
 
 ## Team Members
 - Faiz Rizki Ramadhan

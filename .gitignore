@@ -1,5 +1,16 @@
 .zip
 data/*.csv
+data/cache/
+
+# experiment tracking artifacts
+wandb/
+weave/
+.weave/
+results/*.pkl
+catboost_info/
+
+# machine-local env helper (GPU torch pin; each machine keeps its own)
+scripts/local-sync.sh
 
 playground.ipynb
 
@@ -19,6 +30,8 @@ playground.ipynb
 __pycache__/
 *.py[codz]
 *$py.class
+.pytest_cache/
+.ruff_cache/
 
 # Environments
 .env

@@ -19,6 +19,10 @@ dependencies = [
     "seaborn>=0.13",
     "tqdm>=4.66",
     "pytz>=2026.6",
+    "wandb>=0.31.0",
+    "weave>=0.54.1",
+    "catboost>=1.2.10",
+    "pyyaml>=6.0.3",
 ]
 
 [dependency-groups]

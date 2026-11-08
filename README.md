@@ -37,30 +37,6 @@ We use `uv` to manage the Python environment and dependencies. If you don't have
 - Update everything to the latest allowed versions: `uv sync --upgrade`
 - Lint/format: `uv run ruff check .` / `uv run ruff format .`
 
-## GPU
-
-CatBoost and torch both run on GPU here by default — no flags needed.
-
-- **CatBoost** defaults to `task_type="auto"`: it trains on GPU when CatBoost
-  can see a CUDA device and silently falls back to CPU otherwise (e.g. on a
-  login node). The resolved device is printed in each experiment's log line
-  (`[GPU]`/`[CPU]`) and stored on `model.task_type_resolved_`. You can force
-  either device through a config: `model: {task_type: "CPU"}`.
-- **torch**: the shared lock installs the default PyPI build (CUDA 13). The
-  cluster driver only supports CUDA 12.8 and cannot run cu13 wheels, so this
-  machine keeps a **local** cu126 torch outside the lock — see
-  `scripts/local-sync.sh` (git-ignored, machine-local). It syncs every locked
-  dependency except torch/triton and (re)installs
-  `torch==2.14.1+cu126` from the PyTorch cu126 index whenever it goes missing:
-
-  ```bash
-  uv sync --inexact --no-install-package torch --no-install-package triton
-  uv pip install torch==2.14.1 triton==3.8.0 --index-url https://download.pytorch.org/whl/cu126
-  export UV_NO_SYNC=1   # stop `uv run` auto-sync from reverting the local torch
-  ```
-
-  Use the script instead of bare `uv sync` on this machine.
-
 ## Repository layout
 
 ```

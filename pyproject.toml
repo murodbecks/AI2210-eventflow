@@ -18,6 +18,7 @@ dependencies = [
     "matplotlib>=3.9",
     "seaborn>=0.13",
     "tqdm>=4.66",
+    "pytz>=2026.6",
 ]
 
 [dependency-groups]
@@ -25,6 +26,7 @@ dev = [
     "jupyter>=1.1",
     "ipykernel>=6.29",
     "ruff>=0.8",
+    "pytest>=9.2.0",
 ]
 
 [project.scripts]
@@ -37,3 +39,9 @@ build-backend = "uv_build"
 [tool.uv.build-backend]
 # Package lives at ./eventflow (repo root), not ./src/eventflow
 module-root = ""
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "data: tests that require the downloaded EventFlow CSV files",
+]

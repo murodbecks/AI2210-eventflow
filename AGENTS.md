@@ -17,6 +17,7 @@ Hard rules from the spec — never violate these:
 ```
 eventflow/        # the Python package (installed editable; root layout, not src/)
 notebooks/        # ALL Jupyter notebooks go here
+tests/            # pytest tests; fast unit tests + data contract tests
 data/             # dataset CSVs (git-ignored, download link in README)
 assets/           # project description and other docs
 pyproject.toml    # deps + build config (uv_build, module-root = "")
@@ -28,6 +29,8 @@ uv.lock           # locked dependencies — commit changes to it
 - Package manager: **uv only** (no pip/poetry/conda). Setup: `uv sync`. Run anything: `uv run <cmd>`.
 - Add a dependency with `uv add <pkg>` (dev tools: `uv add --dev <pkg>`) — never edit `dependencies` by hand without syncing.
 - Lint/format: `uv run ruff check .` and `uv run ruff format .`.
+- Test: `uv run pytest`; fast unit tests only: `uv run pytest -m "not data"`; dataset contract tests: `uv run pytest -m data`.
+- Keep tests fast: use small generated DataFrames for unit tests. Mark tests requiring downloaded CSVs with `@pytest.mark.data`; never read the final test labels in tests.
 - Python >= 3.11.
 
 ## Working conventions

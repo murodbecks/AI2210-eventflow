@@ -37,6 +37,16 @@ We use `uv` to manage the Python environment and dependencies. If you don't have
 - Update everything to the latest allowed versions: `uv sync --upgrade`
 - Lint/format: `uv run ruff check .` / `uv run ruff format .`
 
+## Tests
+
+```bash
+uv run pytest              # all tests
+uv run pytest -m "not data"  # fast unit tests; no dataset required
+uv run pytest -m data       # dataset contract tests; requires data/ CSVs
+```
+
+The data tests use only the train and unlabeled test CSVs, never the final test labels.
+
 ## Team Members
 - Faiz Rizki Ramadhan
 - Mohammed Ibrahim Awad 

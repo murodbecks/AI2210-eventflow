@@ -39,8 +39,10 @@ def set_seed(seed: int = SEED) -> None:
 
     print(f"✅ All seeds set to {seed}. Reproducibility mode: ON")
 
+
 def timestamp() -> str:
     return datetime.now(GST_TIMEZONE).strftime("%Y%m%d_%H%M%S")
 
-if __name__=="__main__":
+
+if __name__ == "__main__":
     print(f"current time is: {timestamp()}")

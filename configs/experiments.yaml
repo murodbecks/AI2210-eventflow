@@ -1,0 +1,110 @@
+# Experiment definitions for scripts/run_experiments.py
+#
+# Structure:
+#   defaults  – shared settings, deep-merged into every experiment
+#   experiments – per-experiment overrides (name -> nested keys of ExperimentConfig)
+#
+# Feature groups: last_events, streaks, window_shares, time_since_last, gaps,
+# expanding, event_context, system, sensors
+#
+# Run:
+#   uv run python scripts/run_experiments.py --list
+#   uv run python scripts/run_experiments.py --only E1,E2
+#   uv run python scripts/run_experiments.py --smoke --only E1,R1 --no-wandb
+#
+# Every experiment runs once per seed below (split, early-stopping subset and
+# model seed all change); compare experiments on the mean ± std summary.
+# Model selection metric: log_loss_test_like (rows with >= 90 observed events).
+
+seeds: [42, 43, 44]
+
+defaults:
+  features:
+    feature_groups: [last_events, streaks, window_shares, time_since_last, gaps, expanding, event_context, system, sensors]
+    last_k: 5
+    window_sizes: [10, 20, 50]
+  min_position: 50
+  stride: 1
+  n_val_sequences: 500
+  eval_fraction: 0.05
+  model:
+    iterations: 3000            # cap; early stopping picks the real count
+    early_stopping_rounds: 100
+    learning_rate: 0.05
+    depth: 6
+    l2_leaf_reg: 3.0
+  calibrate: true               # temperature fitted on the early-stopping set
+  use_wandb: true
+  tags: [ladder]
+
+experiments:
+  # ---- feature ladder: add one group family at a time ----
+  E1-core:
+    features:
+      feature_groups: [last_events, system]
+    tags: [ladder]
+
+  E2-window:
+    features:
+      feature_groups: [last_events, system, window_shares, streaks]
+    tags: [ladder]
+
+  E3-time:
+    features:
+      feature_groups: [last_events, system, window_shares, streaks, time_since_last, gaps]
+    tags: [ladder]
+
+  E4-sensors:
+    features:
+      feature_groups: [last_events, system, window_shares, streaks, time_since_last, gaps, sensors, event_context]
+    tags: [ladder]
+
+  E5-full:
+    tags: [ladder]
+
+  # ---- framing ablations on the full feature set ----
+  A1-minpos0:
+    min_position: 0
+    tags: [ablation]
+
+  A2-stride2:
+    stride: 2
+    tags: [ablation]
+
+  # ---- recursive rollout: reduced conditioning vs sensor dropout ----
+  R1-rollout-reduced:
+    features:
+      feature_groups: [last_events, streaks, window_shares, time_since_last, gaps, expanding, event_context, system]
+    rollout:
+      horizon: 20
+      n_samples: 3
+      temperature: 1.0
+      max_prefixes: 100
+    tags: [rollout]
+
+  R2-rollout-dropout:
+    sensor_dropout: 0.3
+    sensor_dropout_length: 10
+    rollout:
+      horizon: 20
+      n_samples: 3
+      temperature: 1.0
+      max_prefixes: 100
+    tags: [rollout]
+
+  # ---- hyperparameter candidates on the full feature set ----
+  H1-depth8:
+    model:
+      depth: 8
+    tags: [hyperparam]
+
+  H2-lr02:
+    model:
+      learning_rate: 0.2
+      iterations: 800
+    tags: [hyperparam]
+
+  H3-l2reg6:
+    model:
+      l2_leaf_reg: 6.0
+    tags: [hyperparam]

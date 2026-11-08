@@ -1,16 +1,28 @@
 """Leakage-safe sequence splits and Log Loss reporting.
 
 Splits are always made on ``sequence_id`` (whole histories move together), and
-Log Loss is reported consistently: overall, on final transitions only (the
-test-like condition), and per class (mean cost of each true class, which
-exposes the rare classes that dominate the metric).
+Log Loss is reported consistently: overall, on final transitions only, on
+test-like rows (history at least as long as a test prefix), and per class
+(mean cost of each true class, which exposes the rare classes that dominate
+the metric). Error-analysis helpers break the loss down by position and
+tabulate confusions.
 """
+
+import itertools
 
 import numpy as np
 import pandas as pd
 from sklearn.utils import check_random_state
 
 EPS = 1e-15
+
+# Test prefixes contain 90-250 observed events, so the last observed event of a
+# test row sits at event_index >= 89. Validation rows at or past this position
+# are "test-like".
+TEST_MIN_POSITION = 89
+
+# Bucket edges (by event_index of the last observed event) for loss_by_position.
+POSITION_BUCKETS: tuple[int, ...] = (0, 50, 89, 150, 250)
 
 
 def split_sequences(
@@ -63,12 +75,20 @@ def log_loss_report(
     proba: pd.DataFrame,
     classes: list[str],
     is_final: pd.Series | None = None,
+    positions: pd.Series | None = None,
+    test_min_position: int = TEST_MIN_POSITION,
 ) -> dict:
-    """Overall + final-transition Log Loss plus per-class costs.
+    """Overall, final-transition and test-like Log Loss plus per-class costs.
 
-    Keys: ``log_loss``, ``log_loss_final``, ``n``, ``n_final``,
-    ``per_class_cost`` (dict). ``log_loss_final`` is the number that tracks
-    the test condition and should drive model selection.
+    Keys: ``log_loss``, ``n``, ``per_class_cost`` (dict), and when given
+    ``is_final``: ``log_loss_final`` / ``n_final``; when given ``positions``
+    (the ``event_index`` of the last observed event of each row):
+    ``log_loss_test_like`` / ``n_test_like``.
+
+    ``log_loss_test_like`` scores every row whose observed history is as long
+    as a test prefix (>= 90 events). It matches the test condition like
+    ``log_loss_final`` does, but has ~100x more rows, so it is the number that
+    should drive model selection.
     """
     report: dict = {
         "log_loss": multiclass_log_loss(y_true, proba, classes),
@@ -80,8 +100,57 @@ def log_loss_report(
             y_true[final_mask], proba[final_mask], classes
         )
         report["n_final"] = int(final_mask.sum())
+    if positions is not None:
+        like_mask = positions.to_numpy() >= test_min_position
+        if like_mask.any():
+            report["log_loss_test_like"] = multiclass_log_loss(
+                y_true[like_mask], proba[like_mask], classes
+            )
+        report["n_test_like"] = int(like_mask.sum())
     report["per_class_cost"] = per_class_costs(y_true, proba, classes).to_dict()
     return report
+
+
+def loss_by_position(
+    y_true: pd.Series,
+    proba: pd.DataFrame,
+    classes: list[str],
+    positions: pd.Series,
+    edges: tuple[int, ...] = POSITION_BUCKETS,
+) -> pd.DataFrame:
+    """Log Loss per bucket of observed-history position (error analysis).
+
+    Bucket ``"a-b"`` holds rows with ``a <= position < b``; the last bucket is
+    open-ended (``"a+"``). Empty buckets are dropped.
+    """
+    pos = positions.to_numpy()
+    bounds = list(edges) + [np.inf]
+    rows = []
+    for lo, hi in itertools.pairwise(bounds):
+        mask = (pos >= lo) & (pos < hi)
+        if not mask.any():
+            continue
+        label = f"{lo}+" if np.isinf(hi) else f"{lo}-{int(hi) - 1}"
+        rows.append(
+            {
+                "positions": label,
+                "n": int(mask.sum()),
+                "log_loss": multiclass_log_loss(y_true[mask], proba[mask], classes),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def confusion_counts(
+    y_true: pd.Series, proba: pd.DataFrame, classes: list[str]
+) -> pd.DataFrame:
+    """Counts of (true class, argmax predicted class); rows = true classes."""
+    predicted = proba.reindex(columns=classes).to_numpy().argmax(axis=1)
+    pred_labels = pd.Categorical(np.asarray(classes)[predicted], categories=classes)
+    true_labels = pd.Categorical(y_true.to_numpy(), categories=classes)
+    table = pd.crosstab(true_labels, pred_labels, dropna=False)
+    table.index.name, table.columns.name = "true", "predicted"
+    return table.reindex(index=classes, columns=classes, fill_value=0)
 
 
 def constant_baseline(

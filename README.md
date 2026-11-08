@@ -68,16 +68,22 @@ eventflow/            # the Python package
   config.py           #   ExperimentConfig / FeatureConfig — every knob in one object
   features.py         #   causal feature groups (window shares, streaks, time-since-last, …)
   framing.py          #   transition rows: features at t → target event_type[t+1]
-  validation.py       #   group split by sequence_id, Log Loss (overall/final/per-class)
+  validation.py       #   group split by sequence_id, Log Loss (overall/final/test-like/per-class), error analysis
+  calibration.py      #   temperature scaling of predicted probabilities
   models/             #   NextEventModel interface + CatBoost implementation
   forecasting.py      #   recursive multi-step rollout + generative diagnostics
-  experiment.py       #   run_experiment(config) → metrics → wandb
+  experiment.py       #   run_experiment(config) → metrics → wandb; run_seeds / summarize_seeds
+  final.py            #   refit on all training data, predict test prefixes, evaluate
 notebooks/            # EDA notebooks
 tests/                # pytest: fast unit tests + data contract tests
 configs/experiments.yaml  # experiment definitions (defaults + named overrides)
-scripts/run_experiments.py  # CLI driver for the YAML
+scripts/run_experiments.py  # CLI driver for the YAML (3 seeds per experiment)
+scripts/train_final.py      # final model + test predictions (+ --evaluate)
 data/                 # dataset CSVs (git-ignored) + feature cache (data/cache/)
-results/experiments.csv    # append-only experiment log (commit this)
+results/experiments.csv    # append-only per-run experiment log (commit this)
+results/experiments_summary.csv  # mean ± std over seeds per experiment (commit this)
+results/final.csv          # final test-set scores (commit this)
+models/, results/predictions/  # saved models and test probabilities (git-ignored)
 ```
 
 ## Running experiments
@@ -85,10 +91,30 @@ results/experiments.csv    # append-only experiment log (commit this)
 Experiments are defined in [`configs/experiments.yaml`](configs/experiments.yaml):
 shared `defaults` are deep-merged into each named experiment (feature ladder
 `E*`, framing ablations `A*`, rollouts `R*`, hyperparameters `H*`). Each run
-trains on all transition rows (respecting `min_position`/`stride`), scores a
-held-out sequence group (overall + final-transition Log Loss + per-class
-costs), optionally runs a recursive rollout evaluation, and logs everything
-to the `eventflow` wandb project plus one row in `results/experiments.csv`.
+trains on all transition rows (respecting `min_position`/`stride`) with early
+stopping on a 5% subset of training sequences, fits a calibration temperature
+on that same subset, scores a held-out sequence group, optionally runs a
+recursive rollout evaluation, and logs everything to the `eventflow` wandb
+project plus one row in `results/experiments.csv`.
+
+Every experiment runs once per seed in the YAML's `seeds` (3 by default). The
+seed changes the validation split, the early-stopping subset and the model
+seed. The seeds of one experiment share a wandb group, and a mean ± std summary
+goes to `results/experiments_summary.csv`. Every run has a unique `run_id`
+(wandb run id, CSV column) and every invocation a `batch_id`.
+
+Validation metrics, all Log Loss:
+
+- `log_loss_test_like` — rows whose history is as long as a test prefix
+  (>= 90 observed events). **Use this for model selection**: it matches the
+  test condition and has ~100x more rows than `log_loss_final`.
+- `log_loss_final` — the last transition of each validation sequence only.
+- `log_loss` — every position, including short early histories.
+- `*_calibrated` — the same after temperature scaling.
+
+Baselines (constant marginal, previous-event table) are reported on the same
+rows. wandb also gets per-class costs, a confusion matrix, Log Loss by
+position bucket, feature importance and `best_iteration`.
 
 ```bash
 uv run python scripts/run_experiments.py --list              # show all experiments
@@ -101,7 +127,21 @@ uv run python scripts/run_experiments.py --smoke --only E1-core --no-wandb  # mi
 Edit the YAML (or add new entries) to test preprocessing variants, hyperparameters,
 or the rollout ablation (reduced event/time-only conditioning vs `sensor_dropout`).
 Log Loss reference points from the spec: uniform ≈ 2.64, previous-event
-transition table ≈ 1.81, template LR ≈ 1.75 — compare against `log_loss_final`.
+transition table ≈ 1.81, template LR ≈ 1.75 — compare against
+`log_loss_test_like` / `log_loss_final`.
+
+### Final model and test set
+
+```bash
+uv run python scripts/train_final.py                        # E5-full → models/ + results/predictions/
+uv run python scripts/train_final.py --experiment H1-depth8 # any YAML experiment
+uv run python scripts/train_final.py --evaluate             # also score the test labels → results/final.csv
+```
+
+Stage A early-stops on 5% of the training sequences (picks the tree count and
+the temperature); stage B refits on all 6,500 sequences with that tree count.
+The test labels are read **only** with `--evaluate`: use it once on the model
+you already chose on validation, never to compare candidates.
 
 Feature builds are cached under `data/cache/` keyed by the feature config; delete
 that directory after changing `features.py` itself. wandb runs degrade to

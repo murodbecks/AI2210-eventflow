@@ -9,7 +9,9 @@ Rationale for the defaults:
   leak-safely, so the raw causal feature frame goes in untouched.
 """
 
+import json
 import warnings
+from pathlib import Path
 
 import pandas as pd
 from catboost import CatBoostClassifier, CatBoostError, Pool
@@ -21,7 +23,10 @@ from eventflow.utils import SEED
 DEFAULT_PARAMS: dict = {
     "loss_function": "MultiClass",
     "eval_metric": "MultiClass",
-    "iterations": 1500,
+    "iterations": 3000,
+    # Stop once the eval loss has not improved for this many trees; only used
+    # when an eval set is passed to fit (ignored otherwise).
+    "early_stopping_rounds": 100,
     "learning_rate": 0.05,
     "depth": 6,
     "l2_leaf_reg": 3.0,
@@ -52,6 +57,14 @@ def prepare_frame(X: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     return prepared, cat_features
 
 
+def _jsonable(value) -> bool:
+    try:
+        json.dumps(value)
+    except TypeError:
+        return False
+    return True
+
+
 def resolve_task_type(task_type: str) -> str:
     """Map ``"auto"`` to GPU when CatBoost can see a CUDA device, else CPU."""
     if task_type != "auto":
@@ -72,6 +85,9 @@ class CatBoostNextEvent(NextEventModel):
         self.model: CatBoostClassifier | None = None
         self.classes_: list[str] = []
         self.task_type_resolved_: str = ""
+        # Index of the best tree on the eval set (0-based); with no eval set it
+        # is the last tree. Number of trees kept = best_iteration_ + 1.
+        self.best_iteration_: int | None = None
 
     def fit(
         self,
@@ -124,7 +140,47 @@ class CatBoostNextEvent(NextEventModel):
                 verbose=False,
             )
             self.task_type_resolved_ = "CPU"
+        best = self.model.get_best_iteration()
+        self.best_iteration_ = (
+            int(best) if best is not None else self.model.tree_count_ - 1
+        )
         return self
+
+    def save(self, path: str | Path, extra: dict | None = None) -> Path:
+        """Save the CatBoost model (``.cbm``) plus a JSON sidecar of metadata.
+
+        The sidecar keeps the global class list (which may include classes the
+        booster never saw) so a reloaded model predicts the same columns.
+        ``extra`` (JSON-serialisable) is stored under the sidecar's ``extra``
+        key, e.g. the calibration temperature and feature config.
+        """
+        if self.model is None:
+            raise RuntimeError("Model is not fitted.")
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.model.save_model(str(path))
+        meta = {
+            "classes": self.classes_,
+            "params": {k: v for k, v in self.params.items() if _jsonable(v)},
+            "task_type_resolved": self.task_type_resolved_,
+            "best_iteration": self.best_iteration_,
+            "extra": extra or {},
+        }
+        path.with_suffix(".json").write_text(json.dumps(meta, indent=2))
+        return path
+
+    @classmethod
+    def load(cls, path: str | Path) -> "CatBoostNextEvent":
+        """Load a model written by :meth:`save`."""
+        path = Path(path)
+        meta = json.loads(path.with_suffix(".json").read_text())
+        wrapper = cls(**meta["params"])
+        wrapper.model = CatBoostClassifier()
+        wrapper.model.load_model(str(path))
+        wrapper.classes_ = list(meta["classes"])
+        wrapper.task_type_resolved_ = meta.get("task_type_resolved", "")
+        wrapper.best_iteration_ = meta.get("best_iteration")
+        return wrapper
 
     def predict_proba(self, X: pd.DataFrame) -> pd.DataFrame:
         if self.model is None:

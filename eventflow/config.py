@@ -102,6 +102,11 @@ class ExperimentConfig:
     - ``rollout`` (optional dict) enables the recursive multi-step evaluation
       on validation prefixes. Keys: ``horizon``, ``n_samples``,
       ``temperature``, ``max_prefixes``, ``strategy`` ("sample" or "greedy").
+    - ``calibrate`` fits a temperature on the early-stopping eval set and
+      reports ``*_calibrated`` metrics alongside the raw ones.
+    - ``save_model`` writes the fitted model to ``model_dir``.
+    - ``group`` is the wandb run group; the runner sets it so the seeds of one
+      experiment in one batch are grouped together.
     """
 
     name: str
@@ -116,7 +121,11 @@ class ExperimentConfig:
     model_name: str = "catboost"
     model: dict = field(default_factory=dict)
     rollout: dict | None = None
+    calibrate: bool = True
+    save_model: bool = False
+    model_dir: str = "models"
     use_wandb: bool = True
+    group: str | None = None
     tags: tuple[str, ...] = ()
     seed: int = SEED
 

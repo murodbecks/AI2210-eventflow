@@ -92,6 +92,17 @@ experiments:
       max_prefixes: 100
     tags: [rollout]
 
+  # ---- feature additions (after the window_shares fix) ----
+  # X1: identical to E5-full; re-run after fixing window_shares to measure the fix.
+  X1-window-fixed:
+    tags: [features]
+
+  # X2: X1 + rows_since_last (event-count recency, 14 columns).
+  X2-rows-since:
+    features:
+      feature_groups: [last_events, streaks, window_shares, time_since_last, rows_since_last, gaps, expanding, event_context, system, sensors]
+    tags: [features]
+
   # ---- hyperparameter candidates on the full feature set ----
   H1-depth8:
     model:

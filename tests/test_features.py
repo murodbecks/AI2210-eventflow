@@ -181,3 +181,50 @@ def test_unknown_group_rejected(synth_factory):
     config = FeatureConfig(feature_groups=("nonexistent",), use_cache=False)
     with pytest.raises(ValueError, match="Unknown feature groups"):
         build_features(df, config)
+
+
+def test_window_share_after_window_is_a_true_share():
+    """Regression test: shares must stay in [0, 1] once position > window."""
+    df = pd.DataFrame(
+        {
+            "sequence_id": ["S"] * 5,
+            "event_index": range(5),
+            "timestamp": [1.0, 2.0, 3.0, 4.0, 5.0],
+            "event_type": ["A", "A", "B", "A", "A"],
+        }
+    )
+    config = FeatureConfig(
+        feature_groups=("window_shares",),
+        window_sizes=(3,),
+        event_classes=("A", "B"),
+        use_cache=False,
+    )
+    features = build_features(df, config)
+    # Position 4 window = last 3 events {B, A, A} -> share_A = 2/3 (not 1.0).
+    assert features.loc[4, "share_A_w3"] == pytest.approx(2 / 3)
+    assert features.loc[4, "share_B_w3"] == pytest.approx(1 / 3)
+    assert (features.to_numpy() <= 1.0 + 1e-9).all()
+
+
+def test_rows_since_last_values():
+    df = pd.DataFrame(
+        {
+            "sequence_id": ["S", "S", "S", "S", "T", "T"],
+            "event_index": [0, 1, 2, 3, 0, 1],
+            "timestamp": [1.0, 2.0, 4.0, 9.0, 1.0, 2.0],
+            "event_type": ["A", "A", "B", "A", "B", "A"],
+        }
+    )
+    config = FeatureConfig(
+        feature_groups=("rows_since_last",),
+        event_classes=("A", "B"),
+        use_cache=False,
+    )
+    f = build_features(df, config)
+    # Sequence S: A A B A -> rows since A = 0,0,1,0 ; since B = nan,nan,0,1
+    assert f.loc[:3, "rows_since_A"].tolist() == [0, 0, 1, 0]
+    assert f.loc[:3, "rows_since_B"].isna().tolist()[:2] == [True, True]
+    assert f.loc[2:3, "rows_since_B"].tolist() == [0, 1]
+    # Sequence T must not inherit anything from S: A has not occurred at its row 0.
+    assert np.isnan(f.loc[4, "rows_since_A"])
+    assert f.loc[5, "rows_since_B"] == 1

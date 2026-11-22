@@ -20,7 +20,7 @@ dependencies = [
     "tqdm>=4.66",
     "pytz>=2026.6",
     "catboost>=1.2.10",
-    "xgboost>=3.2.0",
+    "wandb>=0.31.2",
 ]
 
 [dependency-groups]

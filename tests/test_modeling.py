@@ -1,7 +1,5 @@
 """Tests for eventflow.modeling: target, baselines, CatBoost, causality guard."""
 
-from typing import ClassVar
-
 import numpy as np
 import pandas as pd
 
@@ -9,7 +7,6 @@ from eventflow.modeling import (
     CatBoostNextEvent,
     MarginalModel,
     PreviousEventModel,
-    XGBoostNextEvent,
     next_event_type,
 )
 
@@ -126,34 +123,3 @@ class TestCatBoostNextEvent:
             proba_before[stable].to_numpy(),
             proba_after.iloc[: len(event_df)][stable].to_numpy(),
         )
-
-
-class TestXGBoostNextEvent:
-    # CPU + tiny trees: the local suite must not need a GPU.
-    FAST: ClassVar[dict] = {
-        "n_estimators": 15,
-        "learning_rate": 0.3,
-        "device": "cpu",
-        "max_depth": 4,
-    }
-
-    def test_predict_proba_contract(self, event_df):
-        model = XGBoostNextEvent(min_position=0, **self.FAST).fit(event_df)
-        proba = model.predict_proba(event_df)
-        assert list(proba.columns) == model.classes_
-        assert proba.index.equals(event_df.index)
-        assert np.allclose(proba.sum(axis=1), 1.0)
-
-    def test_learns_deterministic_chain(self):
-        df = _chain_df()
-        model = XGBoostNextEvent(n_lags=2, min_position=0, **self.FAST).fit(df)
-        proba = model.predict_proba(df)
-        after_a = proba[df["event_type"] == "A"]
-        assert after_a["B"].mean() > 0.5
-
-    def test_cuda_falls_back_to_cpu(self, event_df):
-        model = XGBoostNextEvent(
-            min_position=0, **(self.FAST | {"device": "cuda"})
-        ).fit(event_df)
-        assert model.model is not None
-        assert np.allclose(model.predict_proba(event_df).sum(axis=1), 1.0)

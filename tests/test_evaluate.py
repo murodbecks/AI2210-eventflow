@@ -51,16 +51,19 @@ class TestSplitsAndMetrics:
             positions=df["event_index"],
             test_min_position=4,
         )
-        assert report["n"] == 2 * 11
-        assert report["n_final"] == 2
-        assert report["n_test_like"] == 2 * (11 - 4)
+        # main view: rows with position >= 4 (7 per sequence)
+        assert report["n"] == 2 * 7
+        # last view: one final transition per sequence
+        assert report["n_last"] == 2
+        # all view: every scored transition
+        assert report["n_all"] == 2 * 11
         assert set(report["per_class_cost"]) == {"A", "B", "C"}
         # Constant marginal prediction: log loss equals the scored rows'
         # empirical entropy under the (constant) predicted distribution.
         p = proba.to_numpy()[0]
         freq = y.dropna().value_counts(normalize=True).reindex(proba.columns)
         expected = -(freq.to_numpy() * np.log(p)).sum()
-        assert report["log_loss"] == pytest.approx(expected, abs=1e-9)
+        assert report["log_loss_all"] == pytest.approx(expected, abs=1e-9)
 
 
 class TestTestSetPrediction:

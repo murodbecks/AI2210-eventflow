@@ -60,7 +60,11 @@ uv run python -m eventflow.main --model catboost --test --score-test  # + final 
 ```
 
 Model selection happens on validation only; the test labels are final
-evaluation, read only through `--score-test`.
+evaluation, read only through `--score-test`. Runs are tracked to wandb
+(`eventflow-experimental`; skip with `--no-track`) and write
+`results/<name>.json` locally — `--name` decides both, and a name whose
+results file exists is refused, so name runs by what varies
+(`catboost-lag10`, `catboost-time`).
 
 ## Team Members
 - Faiz Rizki Ramadhan

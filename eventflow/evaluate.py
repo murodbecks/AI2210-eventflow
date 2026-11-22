@@ -6,7 +6,10 @@ final test set; notebooks can use them directly on any probability frame.
 
 All probability frames share one convention: a DataFrame whose columns are
 the class names — one row per scored transition, or one row per predicted
-sequence (:func:`predict_next_proba`).
+sequence (:func:`predict_next_proba`). ``log_loss_report`` returns three
+validation views: ``log_loss`` (the main one: rows with test-length
+histories), ``log_loss_last`` (each sequence's final transition), and
+``log_loss_all`` (every row).
 """
 
 from __future__ import annotations
@@ -83,36 +86,42 @@ def log_loss_report(
     positions: pd.Series | np.ndarray | None = None,
     test_min_position: int = TEST_MIN_POSITION,
 ) -> dict:
-    """Overall, final-transition and test-like Log Loss plus per-class costs.
+    """Validation Log Loss in three views plus per-class costs.
 
     Rows with a NaN target (each sequence's last row — no next event) are
-    dropped. When ``sequence_ids`` and ``positions`` (the ``event_index`` of
-    each row) are given, two extra views are reported:
+    dropped. Views:
 
-    - ``log_loss_final``: transitions into each sequence's last event — the
-      exact condition the test set measures, but few rows.
-    - ``log_loss_test_like``: every row with at least ``test_min_position``
-      observed prior events — the test condition with ~100x more rows; use
-      this one for model selection.
+    - ``log_loss``: rows whose observed history is at least as long as a
+      test prefix (>= ``test_min_position`` events) — the test condition with
+      ~100x more rows than the real test set. **The model-selection number.**
+    - ``log_loss_last``: only the transitions into each sequence's last
+      event — the literal test question, but few rows.
+    - ``log_loss_all``: every row, including short early histories (a
+      different, harder event mix; reported for completeness).
+
+    The last two require ``sequence_ids`` and ``positions`` (the
+    ``event_index`` of each row).
     """
     scored = y_true.notna().to_numpy()
     y = y_true[scored].reset_index(drop=True)
     p = proba[scored].reset_index(drop=True)
-    report: dict = {
-        "log_loss": multiclass_log_loss(y, p, classes),
-        "n": len(y),
-    }
+    report: dict = {}
     if sequence_ids is not None and positions is not None:
         seq = pd.Series(np.asarray(sequence_ids))[scored].reset_index(drop=True)
         pos = pd.Series(np.asarray(positions))[scored].reset_index(drop=True)
-        is_final = pos == (pos.groupby(seq).transform("max") - 1)
-        report["log_loss_final"] = multiclass_log_loss(
-            y[is_final], p[is_final], classes
-        )
-        report["n_final"] = int(is_final.sum())
-        like = pos >= test_min_position
-        report["log_loss_test_like"] = multiclass_log_loss(y[like], p[like], classes)
-        report["n_test_like"] = int(like.sum())
+        is_last = pos == (pos.groupby(seq).transform("max") - 1)
+        report["log_loss_last"] = multiclass_log_loss(y[is_last], p[is_last], classes)
+        report["n_last"] = int(is_last.sum())
+    main = (
+        np.asarray(positions)[scored] >= test_min_position
+        if positions is not None
+        else np.ones(len(y), dtype=bool)
+    )
+    report["log_loss"] = multiclass_log_loss(y[main], p[main], classes)
+    report["n"] = int(main.sum())
+    if positions is not None:
+        report["log_loss_all"] = multiclass_log_loss(y, p, classes)
+        report["n_all"] = len(y)
     report["per_class_cost"] = per_class_costs(y, p, classes).to_dict()
     return report
 

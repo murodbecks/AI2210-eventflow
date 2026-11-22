@@ -56,6 +56,21 @@ The codebase should stay **clear, concise, and hackable** — one obvious place 
 - **Rule of three for shared helpers.** Duplicating a 3-line trick next to its two users beats a premature shared module; extract only once 2+ models genuinely need the same thing.
 - **Baselines are models too** — they implement the same interface, so any evaluation path works with them for free.
 - **Val for decisions, test once at the end.** All model selection/tuning uses validation splits from the training data. The test labels are read only through `main.py --test --score-test`.
+- **Experiment tracking** — see the *Experiment tracking* section below.
+
+## Experiment tracking
+
+wandb project and entity names are in `utils.py`. The API key lives in `.env` at the repo root — git-ignored, loaded by `utils.load_env()`, never printed or committed; the mirror rsync carries it to the HPC.
+
+- **Where the code lives:** all wandb code is one `# --- tracking ---` section in `main.py`. Models never import wandb — they expose `history_` (`{"train": [...], "holdout": [...]}` per iteration/epoch) and optionally `feature_importance()`. Tracking degrades to untracked runs when wandb is unavailable; `--no-track` skips it.
+- **Metric vocabulary (fixed; nothing gets logged without a named home):**
+  - `train/loss`, `train/holdout_loss` — per iteration/epoch: fitting loss and early-stopping holdout loss (their gap is the overfitting signal)
+  - `val/log_loss` — **the** validation number: rows with test-length histories (≥ 90 events). Model selection happens here
+  - `val/log_loss_last` — final transition of each validation sequence (the literal test question, few rows)
+  - `features/importance`, `features/class_cost_<CLASS>` — the features panel
+  - `test/log_loss` — the real test protocol (`--test --score-test`), logged once at the end
+- **Not logged to wandb:** baselines (marginal / previous-event stay in the local `results/<name>.json` as reference columns), the all-positions `log_loss_all`, and anything else without a named home. A new metric earns its prefix when a real need appears, never "just in case".
+- **Run naming is manual and careful.** `--name` decides the wandb run name and `results/<name>.json`; the CLI refuses a name whose results file already exists (the log is append-only). Short lowercase names that say what varies: `catboost-lag10`, `catboost-time`, `gru-d128`. No auto-suffixes, no timestamps, no generated tags.
 
 ## Compute
 

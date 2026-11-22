@@ -20,14 +20,11 @@ Causality is each model's responsibility: row ``t`` may depend on events
 ``tests/test_modeling.py`` guards this by mutation.
 """
 
-import warnings
 from abc import ABC, abstractmethod
 
 import numpy as np
 import pandas as pd
 from catboost import CatBoostClassifier, Pool
-from xgboost import XGBClassifier
-from xgboost.core import XGBoostError
 
 from eventflow.processing import get_categorical_column_names
 from eventflow.utils import SEED
@@ -136,15 +133,21 @@ class PreviousEventModel(NextEventModel):
         return proba.div(proba.sum(axis=1), axis=0)
 
 
-# --- tabular representation ---
-class LagSnapshotModel(NextEventModel):
-    """Shared representation for tabular next-event models.
+# --- boosted-tree model ---
+class CatBoostNextEvent(NextEventModel):
+    """Gradient-boosted trees (CatBoost) over a per-row lag snapshot.
 
-    Per-row snapshot of the recent history: the raw context fields plus the
-    last ``n_lags`` event and subsystem identities (``*_lag_0`` is the current
-    event; a lag with no history yet is defined as ``START``). This is a
-    learned, feature-rich version of the previous-event baseline — the first
-    rung of the feature ladder; every added feature group becomes an ablation.
+    Representation: the raw context fields plus the last ``n_lags`` event and
+    subsystem identities (``*_lag_0`` is the current event; a lag with no
+    history yet is ``START``) — a learned, feature-rich version of the
+    previous-event baseline, and the first rung of the feature ladder: every
+    added feature group becomes an ablation. Sensor columns are deliberately
+    absent for now (the next dataset-expansion step).
+
+    ``MultiClass`` loss *is* multiclass Log Loss, matching the project metric,
+    and CatBoost handles NaN and native categorical splits, so the snapshot
+    goes in as built. Pass ``task_type="GPU"`` to use the cluster GPUs
+    (verified working there); the default CPU mode is slower but portable.
 
     Parameters
     ----------
@@ -157,9 +160,24 @@ class LagSnapshotModel(NextEventModel):
         all >= 90 events long.
     """
 
-    def __init__(self, n_lags: int = 5, min_position: int = 50):
+    def __init__(self, n_lags: int = 5, min_position: int = 50, **params):
         self.n_lags = n_lags
         self.min_position = min_position
+        self.params: dict = {
+            "loss_function": "MultiClass",
+            "eval_metric": "MultiClass",
+            # MultiClass grows iterations x n_classes trees; 800 @ lr 0.1 is a
+            # sensible full-data budget, with early stopping usually cutting it.
+            "iterations": 800,
+            "learning_rate": 0.1,
+            "depth": 6,
+            "l2_leaf_reg": 3.0,
+            "early_stopping_rounds": 100,
+            "thread_count": 8,
+            "random_seed": SEED,
+            "verbose": False,
+        } | params
+        self.model: CatBoostClassifier | None = None
 
     def _build_features(self, histories: pd.DataFrame) -> pd.DataFrame:
         sdf, order = _sorted_copy(histories)
@@ -184,36 +202,6 @@ class LagSnapshotModel(NextEventModel):
         ).to_numpy()
         return self._build_features(histories), y, keep
 
-
-# --- boosted-tree models ---
-class CatBoostNextEvent(LagSnapshotModel):
-    """Gradient-boosted trees (CatBoost) over the shared lag snapshot.
-
-    ``MultiClass`` loss *is* multiclass Log Loss, matching the project metric,
-    and CatBoost handles NaN and native categorical splits, so the snapshot
-    goes in as built. Pass ``task_type="GPU"`` to use the cluster GPUs (the
-    workstation driver 570.x runs it fine, verified); the default CPU mode is
-    slower but portable.
-    """
-
-    def __init__(self, n_lags: int = 5, min_position: int = 50, **params):
-        super().__init__(n_lags=n_lags, min_position=min_position)
-        self.params: dict = {
-            "loss_function": "MultiClass",
-            "eval_metric": "MultiClass",
-            # MultiClass grows iterations x n_classes trees; 800 @ lr 0.1 is a
-            # sensible full-data budget, with early stopping usually cutting it.
-            "iterations": 800,
-            "learning_rate": 0.1,
-            "depth": 6,
-            "l2_leaf_reg": 3.0,
-            "early_stopping_rounds": 100,
-            "thread_count": 8,
-            "random_seed": SEED,
-            "verbose": False,
-        } | params
-        self.model: CatBoostClassifier | None = None
-
     def fit(self, histories, eval_histories=None):
         features, y, keep = self._labeled_transitions(histories)
         self.classes_ = sorted(y.dropna().unique().tolist())
@@ -237,7 +225,36 @@ class CatBoostNextEvent(LagSnapshotModel):
 
         self.model = CatBoostClassifier(**params)
         self.model.fit(pool, eval_set=eval_set, verbose=False)
+        self._record_history()
         return self
+
+    def _record_history(self) -> None:
+        """Per-iteration losses as ``{"train": [...], "holdout": [...]}``.
+
+        ``holdout`` is the early-stopping eval subset and is present only when
+        one drove fitting. Deep models later expose the same attribute with
+        per-epoch values.
+        """
+        metric = self.params["eval_metric"]
+        evals = self.model.get_evals_result()
+        history = {"train": list(evals["learn"][metric])}
+        for key, values in evals.items():
+            if key != "learn":
+                history["holdout"] = list(values[metric])
+        self.history_ = history
+
+    def feature_importance(self) -> pd.Series:
+        """Prediction-values importance per feature, sorted descending."""
+        if self.model is None:
+            raise RuntimeError("Model is not fitted.")
+        return (
+            pd.Series(
+                self.model.get_feature_importance(),
+                index=self.model.feature_names_,
+            )
+            .sort_values(ascending=False)
+            .rename("importance")
+        )
 
     def predict_proba(self, histories: pd.DataFrame) -> pd.DataFrame:
         if self.model is None:
@@ -253,108 +270,11 @@ class CatBoostNextEvent(LagSnapshotModel):
         return proba.div(proba.sum(axis=1), axis=0)
 
 
-class XGBoostNextEvent(LagSnapshotModel):
-    """Gradient-boosted trees (XGBoost) over the shared lag snapshot.
-
-    Same representation as :class:`CatBoostNextEvent`; the difference is the
-    booster. XGBoost's ``hist`` tree method runs on CUDA (``device="cuda"``),
-    which trains multiclass on the cluster GPUs in minutes instead of the
-    ~hours CatBoost needs on contended CPUs. Falls back to CPU (with a
-    warning) when no usable CUDA device is available — e.g. laptops.
-
-    ``multi:softprob`` optimizes softmax Log Loss, matching the project
-    metric; categoricals are passed natively (``enable_categorical``) as
-    pandas ``category`` dtype.
-    """
-
-    def __init__(self, n_lags: int = 5, min_position: int = 50, **params):
-        super().__init__(n_lags=n_lags, min_position=min_position)
-        self.params: dict = {
-            "objective": "multi:softprob",
-            "eval_metric": "mlogloss",
-            "device": "cuda",
-            "tree_method": "hist",
-            "n_estimators": 800,
-            "learning_rate": 0.1,
-            "max_depth": 6,
-            "reg_lambda": 3.0,
-            "early_stopping_rounds": 100,
-            "enable_categorical": True,
-            "random_state": SEED,
-            "verbosity": 0,
-        } | params
-        self.model: XGBClassifier | None = None
-
-    def _encode(self, features: pd.DataFrame) -> pd.DataFrame:
-        """Copy with categorical columns as pandas ``category`` dtype."""
-        encoded = features.copy()
-        for column in get_categorical_column_names(encoded):
-            encoded[column] = encoded[column].astype("category")
-        return encoded
-
-    def fit(self, histories, eval_histories=None):
-        features, y, keep = self._labeled_transitions(histories)
-        self.classes_ = sorted(y.dropna().unique().tolist())
-        # xgboost >= 3 requires integer labels; keep a stable mapping.
-        class_to_index = {cls: i for i, cls in enumerate(self.classes_)}
-        y = y.map(class_to_index)
-
-        eval_set = None
-        if eval_histories is not None:
-            eval_features, y_eval, eval_keep = self._labeled_transitions(eval_histories)
-            eval_set = [
-                (
-                    self._encode(eval_features)[eval_keep],
-                    y_eval[eval_keep].map(class_to_index),
-                )
-            ]
-
-        params = dict(self.params)
-        if eval_set is None:
-            # early_stopping_rounds is a constructor option in xgboost >= 3
-            # and requires an eval_set.
-            params.pop("early_stopping_rounds", None)
-        try:
-            self.model = self._fit(params, features, y, keep, eval_set)
-        except XGBoostError as exc:
-            if params.get("device") != "cuda":
-                raise
-            warnings.warn(
-                f"XGBoost CUDA fit failed ({exc}); retrying on CPU.", stacklevel=2
-            )
-            params["device"] = "cpu"
-            self.model = self._fit(params, features, y, keep, eval_set)
-        return self
-
-    def _fit(self, params, features, y, keep, eval_set):
-        model = XGBClassifier(**params)
-        model.fit(
-            self._encode(features)[keep],
-            y[keep],
-            eval_set=eval_set,
-            verbose=False,
-        )
-        return model
-
-    def predict_proba(self, histories: pd.DataFrame) -> pd.DataFrame:
-        if self.model is None:
-            raise RuntimeError("Model is not fitted.")
-        raw = self.model.predict_proba(self._encode(self._build_features(histories)))
-        proba = pd.DataFrame(
-            raw,
-            columns=[self.classes_[int(c)] for c in self.model.classes_],
-            index=histories.index,
-        )
-        proba = proba.reindex(columns=self.classes_, fill_value=1e-9)
-        return proba.div(proba.sum(axis=1), axis=0)
-
-
 # --- registry ---
 MODEL_REGISTRY: dict[str, type[NextEventModel]] = {
     "marginal": MarginalModel,
     "previous_event": PreviousEventModel,
     "catboost": CatBoostNextEvent,
-    "xgboost": XGBoostNextEvent,
 }
 
 

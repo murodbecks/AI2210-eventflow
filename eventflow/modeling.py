@@ -10,7 +10,7 @@ implements::
 ``predict_proba`` row ``t`` returns ``P(event_type[t+1] | events 0..t)`` of the
 same sequence, including each sequence's last row — exactly the test-time
 prediction. Because the interface speaks in raw histories, tabular models do
-their own framing internally while sequence models (GRU, transformer, added
+their own framing internally while sequence models (transformer, added
 later) can skip it entirely; validation and training never care.
 
 Training/evaluation orchestration lives in :mod:`eventflow.main`.
@@ -24,10 +24,12 @@ from abc import ABC, abstractmethod
 
 import numpy as np
 import pandas as pd
+import torch
 from catboost import CatBoostClassifier, Pool
+from torch import nn
 
-from eventflow.processing import get_categorical_column_names
-from eventflow.utils import SEED
+from eventflow.processing import DataProcessor, get_categorical_column_names
+from eventflow.utils import IS_GPU_AVAILABLE, SEED
 
 # Categorical per-event context fields (always present, never missing). The
 # reduced-column mode for tabular models: event identity lags + these fields.
@@ -69,9 +71,20 @@ def next_event_type(df: pd.DataFrame) -> pd.Series:
 
 # --- interface ---
 class NextEventModel(ABC):
-    """A model mapping an event history to a next-event distribution."""
+    """A model mapping an event history to a next-event distribution.
+
+    Optional attributes honored by the training entry point:
+    - ``history_`` (after fit): per-step losses, ``{"train": [...],
+      "holdout": [...], "holdout_steps": [...]}`` for neural models,
+      per-iteration ``{"train": [...], "holdout": [...]}`` for boosted trees.
+    - ``logger(payload, step)`` (before fit, optional): live metric sink set
+      by :mod:`eventflow.main` — models never import wandb themselves.
+    - ``history_live_`` (after fit): True when the model already streamed
+      its curves through ``logger`` (the entry point then skips replay).
+    """
 
     classes_: list[str]
+    logger = None
 
     @abstractmethod
     def fit(
@@ -289,11 +302,255 @@ class CatBoostNextEvent(NextEventModel):
         return proba.div(proba.sum(axis=1), axis=0)
 
 
-# --- registry ---
+# --- deep models ---
+
+
+def _fit_torch(
+    network: nn.Module,
+    train_batches: list,
+    holdout_batches: list,
+    *,
+    epochs: int,
+    patience: int,
+    lr: float,
+    weight_decay: float,
+    logger=None,
+) -> dict:
+    """Train ``network`` on the best available device; return per-step history.
+
+    ``history_`` records one train loss per batch (step = batch index) and
+    the holdout cross-entropy per epoch (``holdout_steps`` marks the batch
+    step of each epoch end). Holdout loss drives early stopping and
+    best-weight restore. ``logger(payload, step)``, when given, receives the
+    same values live.
+    """
+    device = torch.device("cuda" if IS_GPU_AVAILABLE else "cpu")
+    network.to(device)
+    optimizer = torch.optim.AdamW(
+        network.parameters(), lr=lr, weight_decay=weight_decay
+    )
+    history = {"train": [], "holdout": [], "holdout_steps": []}
+    best_loss, best_state, stale, step = float("inf"), None, 0, 0
+    for _ in range(epochs):
+        network.train()
+        for inputs, target in train_batches:
+            inputs = tuple(t.to(device) for t in inputs)
+            target = target.to(device)
+            optimizer.zero_grad()
+            loss = network.loss(inputs, target)
+            loss.backward()
+            optimizer.step()
+            loss_value = loss.item()
+            history["train"].append(loss_value)
+            if logger:
+                logger({"train/loss": loss_value}, step)
+            step += 1
+        network.eval()
+        with torch.no_grad():
+            holdout = float(
+                np.mean(
+                    [
+                        network.loss(
+                            tuple(t.to(device) for t in inputs), target.to(device)
+                        ).item()
+                        for inputs, target in holdout_batches
+                    ]
+                )
+            )
+        history["holdout"].append(holdout)
+        history["holdout_steps"].append(step)
+        if logger:
+            logger({"train/holdout_loss": holdout}, step)
+        if holdout < best_loss - 1e-4:
+            best_loss, stale = holdout, 0
+            best_state = {
+                k: v.detach().clone() for k, v in network.state_dict().items()
+            }
+        else:
+            stale += 1
+            if stale >= patience:
+                break
+    if best_state is not None:
+        network.load_state_dict(best_state)
+    network.to("cpu")
+    return history
+
+
+class _MLPNet(nn.Module):
+    def __init__(self, cat_sizes, n_num, hidden, dropout, n_classes):
+        super().__init__()
+        dims = [32 if size > 10 else 8 for size in cat_sizes]
+        self.embeddings = nn.ModuleList(
+            [nn.Embedding(size + 1, dim) for size, dim in zip(cat_sizes, dims)]
+        )
+        layers, in_dim = [], sum(dims) + n_num
+        for width in hidden:
+            layers += [nn.Linear(in_dim, width), nn.GELU(), nn.Dropout(dropout)]
+            in_dim = width
+        layers.append(nn.Linear(in_dim, n_classes))
+        self.mlp = nn.Sequential(*layers)
+
+    def forward(self, x_cat, x_num):
+        embedded = [emb(x_cat[:, j]) for j, emb in enumerate(self.embeddings)]
+        return self.mlp(torch.cat(embedded + [x_num], dim=1))
+
+    def loss(self, inputs, target):
+        return nn.functional.cross_entropy(self.forward(*inputs), target)
+
+
+class MLPNextEvent(NextEventModel):
+    """Embeddings + MLP over the same lag snapshot as CatBoostNextEvent.
+
+    The controlled "trees vs neural net on identical features" comparison:
+    same columns, same lags — the difference is purely the learner. Expect
+    parity at best (trees are strong on tabular snapshots); its value is the
+    evidence, and the shared plumbing every later deep model reuses.
+    """
+
+    def __init__(
+        self,
+        n_lags: int = 5,
+        min_position: int = 50,
+        context_only: bool = False,
+        hidden: tuple[int, ...] = (256, 128),
+        dropout: float = 0.2,
+        epochs: int = 30,
+        patience: int = 3,
+        batch_size: int = 4096,
+        lr: float = 1e-3,
+        weight_decay: float = 1e-4,
+        **params,
+    ):
+        self.n_lags = n_lags
+        self.min_position = min_position
+        self.context_only = context_only
+        self.params: dict = {
+            "n_lags": n_lags,
+            "context_only": context_only,
+            "hidden": list(hidden),
+            "dropout": dropout,
+            "epochs": epochs,
+            "batch_size": batch_size,
+            "lr": lr,
+        } | params
+        self.hidden, self.dropout = hidden, dropout
+        self.epochs, self.patience, self.batch_size = epochs, patience, batch_size
+        self.lr, self.weight_decay = lr, weight_decay
+        self.network: _MLPNet | None = None
+
+    def _snapshot(self, histories: pd.DataFrame) -> pd.DataFrame:
+        """The CatBoost lag snapshot (shared representation, see that class)."""
+        return CatBoostNextEvent(
+            n_lags=self.n_lags,
+            min_position=self.min_position,
+            context_only=self.context_only,
+        )._build_features(histories)
+
+    def fit(self, histories, eval_histories=None):
+        y = next_event_type(histories)
+        self.classes_ = sorted(y.dropna().unique().tolist())
+        class_to_index = {cls: i for i, cls in enumerate(self.classes_)}
+        keep = (
+            y.notna() & (histories["event_index"].to_numpy() >= self.min_position)
+        ).to_numpy()
+
+        snapshot = self._snapshot(histories)[keep]
+        # Embedding-ready encoding via the shared DataProcessor: ordinal codes
+        # for categoricals, median-imputed + z-scored numerics — fitted on the
+        # training rows only.
+        self.processor_ = DataProcessor(
+            numerical_imputer="simple",
+            scaler="standard",
+            categorical_imputer="constant",
+            categorical_encoder="ordinal",
+        ).fit(snapshot)
+        x_cat, x_num = self._encode(snapshot)
+        target = torch.from_numpy(y[keep].map(class_to_index).to_numpy(dtype=np.int64))
+        holdout_batches = []
+        if eval_histories is not None:
+            y_eval = next_event_type(eval_histories)
+            keep_eval = (
+                y_eval.notna()
+                & (eval_histories["event_index"].to_numpy() >= self.min_position)
+            ).to_numpy()
+            eval_cat, eval_num = self._encode(self._snapshot(eval_histories)[keep_eval])
+            eval_target = torch.from_numpy(
+                y_eval[keep_eval].map(class_to_index).to_numpy(dtype=np.int64)
+            )
+            holdout_batches = [
+                (
+                    (
+                        eval_cat[i : i + self.batch_size],
+                        eval_num[i : i + self.batch_size],
+                    ),
+                    eval_target[i : i + self.batch_size],
+                )
+                for i in range(0, len(eval_target), self.batch_size)
+            ]
+        if not holdout_batches:  # keep early stopping functional without eval data
+            holdout_batches = [((x_cat[:1024], x_num[:1024]), target[:1024])]
+
+        network = _MLPNet(
+            [len(c) for c in self.processor_.categorical_encoder_.categories_],
+            x_num.shape[1],
+            self.hidden,
+            self.dropout,
+            len(self.classes_),
+        )
+        generator = torch.Generator().manual_seed(SEED)
+        rows = torch.randperm(len(target), generator=generator)
+        train_batches = []
+        for i in range(0, len(target), self.batch_size):
+            idx = rows[i : i + self.batch_size]
+            train_batches.append(((x_cat[idx], x_num[idx]), target[idx]))
+
+        logger = getattr(self, "logger", None)
+        self.history_ = _fit_torch(
+            network,
+            train_batches,
+            holdout_batches,
+            epochs=self.epochs,
+            patience=self.patience,
+            lr=self.lr,
+            weight_decay=self.weight_decay,
+            logger=logger,
+        )
+        self.history_live_ = logger is not None
+        self.network = network
+        return self
+
+    def _encode(self, frame: pd.DataFrame) -> tuple:
+        """Frame -> (embedding codes, numeric matrix) via the fitted processor.
+
+        Ordinal codes shift by +1 and clip at 0, so 0 means unseen/missing
+        and 1..k are known categories — the ``nn.Embedding`` convention.
+        """
+        encoded = self.processor_.transform(frame)
+        codes = np.clip(
+            encoded[self.processor_.categorical_columns_].to_numpy(dtype=np.float64)
+            + 1.0,
+            0.0,
+            None,
+        ).astype(np.int64)
+        numeric = encoded[self.processor_.numeric_columns_].to_numpy(dtype=np.float32)
+        return torch.from_numpy(codes), torch.from_numpy(numeric)
+
+    def predict_proba(self, histories: pd.DataFrame) -> pd.DataFrame:
+        if self.network is None:
+            raise RuntimeError("Model is not fitted.")
+        x_cat, x_num = self._encode(self._snapshot(histories))
+        self.network.eval()
+        with torch.no_grad():
+            logits = self.network(x_cat, x_num)
+        proba = torch.softmax(logits, dim=1).numpy()
+        return pd.DataFrame(proba, columns=self.classes_, index=histories.index)
+
+
 MODEL_REGISTRY: dict[str, type[NextEventModel]] = {
     "marginal": MarginalModel,
     "previous_event": PreviousEventModel,
     "catboost": CatBoostNextEvent,
+    "mlp": MLPNextEvent,
 }
 
 

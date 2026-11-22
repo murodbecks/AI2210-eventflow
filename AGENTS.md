@@ -62,7 +62,7 @@ The codebase should stay **clear, concise, and hackable** — one obvious place 
 
 wandb project and entity names are in `utils.py`. The API key lives in `.env` at the repo root — git-ignored, loaded by `utils.load_env()`, never printed or committed; the mirror rsync carries it to the HPC.
 
-- **Where the code lives:** all wandb code is one `# --- tracking ---` section in `main.py`. Models never import wandb — they expose `history_` (`{"train": [...], "holdout": [...]}` per iteration/epoch) and optionally `feature_importance()`. Tracking degrades to untracked runs when wandb is unavailable; `--no-track` skips it.
+- **Where the code lives:** all wandb code is one `# --- tracking ---` section in `main.py`. Models never import wandb — they expose `history_` (per-step losses) and optionally `feature_importance()`, and may receive an optional `logger(payload, step)` attribute from `main` for live per-batch metric streaming (neural models use it; the sink is detached after fit). Numeric scaling / categorical encoding inside deep models reuses `processing.DataProcessor` (ordinal codes + standard scaling) rather than bespoke encoders. Tracking degrades to untracked runs when wandb is unavailable; `--no-track` skips it.
 - **Metric vocabulary (fixed; nothing gets logged without a named home):**
   - `train/loss`, `train/holdout_loss` — per iteration/epoch: fitting loss and early-stopping holdout loss (their gap is the overfitting signal)
   - `val/log_loss` — **the** validation number: rows with test-length histories (≥ 90 events). Model selection happens here

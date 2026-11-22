@@ -26,6 +26,7 @@ Loss.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import time
 from pathlib import Path
@@ -225,24 +226,32 @@ def tracker_start(name: str, config: dict):
 
 
 def log_history(tracker, model: NextEventModel) -> None:
-    """Step curves: train/loss and train/holdout_loss per iteration or epoch.
+    """Replay step curves: train/loss and train/holdout_loss.
 
-    Both series share one step axis and are logged in a single monotonically
-    increasing pass — wandb silently drops out-of-order steps, so separate
-    loops per series would lose everything after the first.
+    Two history layouts are supported: per-index series (boosted trees, one
+    value per iteration) and per-batch trains with epoch-boundary holdout
+    marks (``holdout_steps``, neural models). All events are replayed in one
+    monotonically increasing pass — wandb silently drops out-of-order steps.
+    Skipped entirely when live logging already streamed the same values.
     """
     history = getattr(model, "history_", None)
     if not tracker or not history:
         return
     train = history.get("train", [])
     holdout = history.get("holdout", [])
-    for step in range(max(len(train), len(holdout))):
-        payload = {}
-        if step < len(train):
-            payload["train/loss"] = train[step]
-        if step < len(holdout):
-            payload["train/holdout_loss"] = holdout[step]
-        tracker.log(payload, step=step)
+    steps = history.get("holdout_steps")
+    events = [(step, "train/loss", loss) for step, loss in enumerate(train)]
+    if steps is None:
+        events += [
+            (step, "train/holdout_loss", loss) for step, loss in enumerate(holdout)
+        ]
+    else:
+        events += [
+            (step, "train/holdout_loss", loss) for step, loss in zip(steps, holdout)
+        ]
+    events.sort(key=lambda event: event[0])
+    for step, group in itertools.groupby(events, key=lambda event: event[0]):
+        tracker.log({key: value for _, key, value in group}, step=step)
 
 
 def log_validation(tracker, result: dict) -> None:
@@ -286,6 +295,17 @@ def log_features(tracker, model: NextEventModel) -> None:
             )
         }
     )
+
+
+def log_processor(tracker, model: NextEventModel) -> None:
+    """Record the model's fitted DataProcessor settings in the run config.
+
+    Informational only (wandb config panel, no charts): which imputer /
+    scaler / encoder a deep model used, straight from the fitted processor.
+    """
+    processor = getattr(model, "processor_", None)
+    if tracker and processor is not None:
+        tracker.config.update({"processor": processor.get_params()})
 
 
 # --- cli ---
@@ -342,6 +362,8 @@ def main(argv: list[str] | None = None) -> None:
             "seed": args.seed,
         }
         tracker = None if args.no_track else tracker_start(test_name, config)
+        if tracker:
+            model.logger = lambda payload, step: tracker.log(payload, step=step)
 
         train, test = load_histories(), pd.read_csv(TEST_DATA_PATH)
         print(
@@ -358,6 +380,7 @@ def main(argv: list[str] | None = None) -> None:
         proba.to_csv(out, index_label="sequence_id")
         print(f"predictions for {len(proba)} test sequences -> {out}")
 
+        log_processor(tracker, model)
         if args.score_test:
             loss = score_test(proba)
             if tracker:
@@ -389,10 +412,13 @@ def main(argv: list[str] | None = None) -> None:
         "n_rows": len(df),
     }
     tracker = None if args.no_track else tracker_start(name, config)
+    if tracker:
+        model.logger = lambda payload, step: tracker.log(payload, step=step)
 
     print(f"training {name} on {df['sequence_id'].nunique()} sequences ...", flush=True)
     t0 = time.time()
     result = run(model, df=df, n_val_sequences=args.n_val_sequences, seed=args.seed)
+    model.logger = None  # detach the sink; the fitted model stays tracker-free
     summary = _summary(name, result, (time.time() - t0) / 60)
 
     RESULTS_DIR.mkdir(exist_ok=True)
@@ -402,9 +428,12 @@ def main(argv: list[str] | None = None) -> None:
     print(json.dumps(summary["baselines"]["previous_event"], indent=2))
     print(f"\nwritten to {out}")
 
-    log_history(tracker, model)
+    if not getattr(model, "history_live_", False):
+        # replay curves for models that do not stream them live (CatBoost)
+        log_history(tracker, model)
     log_validation(tracker, result)
     log_features(tracker, model)
+    log_processor(tracker, model)
     if tracker:
         tracker.finish()
 

@@ -16,7 +16,7 @@ class TestMakeModel:
 
     def test_unknown_model_raises(self):
         with pytest.raises(ValueError, match="Unknown model"):
-            make_model("gru")
+            make_model("does_not_exist")
 
 
 class TestRun:

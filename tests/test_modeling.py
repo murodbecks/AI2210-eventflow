@@ -1,5 +1,7 @@
 """Tests for eventflow.modeling: target, baselines, CatBoost, causality guard."""
 
+from typing import ClassVar
+
 import numpy as np
 import pandas as pd
 
@@ -141,3 +143,50 @@ class TestCatBoostNextEvent:
             proba_before[stable].to_numpy(),
             proba_after.iloc[: len(event_df)][stable].to_numpy(),
         )
+
+
+class TestDeepModels:
+    # Tiny CPU training configs; the suite must not need a GPU.
+    MLP_FAST: ClassVar[dict] = {
+        "min_position": 0,
+        "hidden": (16,),
+        "epochs": 30,
+        "patience": 5,
+        "batch_size": 64,
+        "lr": 0.01,
+    }
+
+    def test_mlp_contract_and_learning(self, event_df):
+        from eventflow.modeling import MLPNextEvent
+
+        model = MLPNextEvent(**self.MLP_FAST).fit(event_df)
+        proba = model.predict_proba(event_df)
+        assert list(proba.columns) == model.classes_
+        assert proba.index.equals(event_df.index)
+        assert np.allclose(proba.sum(axis=1), 1.0)
+        assert set(model.history_) <= {"train", "holdout", "holdout_steps"}
+        assert model.history_["train"]  # per-batch losses recorded
+        assert len(model.history_["holdout_steps"]) == len(model.history_["holdout"])
+        # holdout marks land on epoch boundaries (multiples of batch count)
+        assert all(s > 0 for s in model.history_["holdout_steps"])
+        after_a = proba[event_df["event_type"] == "A"]
+        assert after_a["B"].mean() > after_a["A"].mean()
+
+    def test_live_logger_receives_step_updates(self, event_df):
+        from eventflow.modeling import MLPNextEvent
+
+        received = []
+
+        def logger(payload, step):
+            received.append((step, payload))
+
+        model = MLPNextEvent(**self.MLP_FAST)
+        model.logger = logger
+        model.fit(event_df, eval_histories=event_df)
+        model.logger = None
+        assert model.history_live_ is True
+        train_events = [p for _, p in received if "train/loss" in p]
+        holdout_events = [p for _, p in received if "train/holdout_loss" in p]
+        steps = [s for s, _ in received]
+        assert len(train_events) >= len(holdout_events)  # batches outnumber epochs
+        assert steps == sorted(steps)  # monotonically increasing

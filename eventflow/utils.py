@@ -5,18 +5,11 @@ from pathlib import Path
 
 import numpy as np
 import pytz
+import torch
 from sklearn.utils import check_random_state
 
-# torch is only needed by set_seed (and, later, deep models). Tabular runs
-# must survive without it — including a torch install with broken CUDA libs
-# (ImportError) or missing shared objects (OSError at import time).
-try:
-    import torch
-except (ImportError, OSError):  # pragma: no cover - depends on environment
-    torch = None
-
 SEED = 42
-IS_GPU_AVAILABLE = bool(torch and torch.cuda.is_available())
+IS_GPU_AVAILABLE = torch.cuda.is_available()
 
 GST_TIMEZONE = pytz.timezone("Asia/Dubai")  # GST is UTC+4
 

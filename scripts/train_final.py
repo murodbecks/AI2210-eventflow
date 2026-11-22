@@ -1,8 +1,7 @@
 """Train the final model on all training sequences and predict the test set.
 
 Uses one experiment from configs/experiments.yaml (default E5-full): stage A
-early-stops on 5% of the training sequences and fits the calibration
-temperature, stage B refits on every training sequence with that many trees.
+early-stops on 5% of the training sequences to pick the tree count, stage B refits on every training sequence with that many trees.
 The model is saved to models/ and the test-prefix probabilities to
 results/predictions/.
 
@@ -81,9 +80,7 @@ def main() -> None:
 
     train_df = pd.read_csv(REPO_ROOT / TRAIN_DATA_PATH)
     final = train_final_model(config, train_df)
-    logger.info(
-        "Refit on all sequences: %d trees, T=%.3f", final.n_trees, final.temperature
-    )
+    logger.info("Refit on all sequences: %d trees", final.n_trees)
 
     model_path = final.model.save(
         args.model_dir / f"{stem}.cbm", extra=final.metadata() | {"run_id": run_id}
@@ -91,9 +88,7 @@ def main() -> None:
     logger.info("Saved model to %s", model_path)
 
     test_df = pd.read_csv(REPO_ROOT / TEST_DATA_PATH)
-    proba = predict_sequences(
-        final.model, final.feature_config, test_df, final.temperature
-    )
+    proba = predict_sequences(final.model, final.feature_config, test_df)
     args.predictions_dir.mkdir(parents=True, exist_ok=True)
     predictions_path = args.predictions_dir / f"{stem}.csv"
     proba.reset_index().to_csv(predictions_path, index=False)
@@ -103,21 +98,17 @@ def main() -> None:
         return
 
     labels = pd.read_csv(REPO_ROOT / TEST_LABELS_PATH)
-    raw = predict_sequences(final.model, final.feature_config, test_df, 1.0)
-    calibrated_report = evaluate_predictions(proba, labels, final.classes)
-    raw_report = evaluate_predictions(raw, labels, final.classes)
+    report = evaluate_predictions(proba, labels, final.classes)
     prev_event = previous_event_reference(train_df, test_df, labels)
     row = {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
         "run_id": run_id,
         "name": config.name,
         "seed": config.seed,
-        "test_log_loss_calibrated": calibrated_report["log_loss"],
-        "test_log_loss_raw": raw_report["log_loss"],
+        "test_log_loss": report["log_loss"],
         "previous_event_baseline": prev_event,
-        "temperature": final.temperature,
         "n_trees": final.n_trees,
-        "n_test": calibrated_report["n"],
+        "n_test": report["n"],
         "model_path": _display_path(model_path),
         "predictions_path": _display_path(predictions_path),
     }
@@ -127,13 +118,12 @@ def main() -> None:
         frame = pd.concat([pd.read_csv(args.results), frame], ignore_index=True)
     frame.to_csv(args.results, index=False)
     logger.info(
-        "TEST log loss: %.4f calibrated, %.4f raw (previous-event %.4f) -> %s",
-        row["test_log_loss_calibrated"],
-        row["test_log_loss_raw"],
+        "TEST log loss: %.4f (previous-event %.4f) -> %s",
+        row["test_log_loss"],
         prev_event,
         args.results,
     )
-    print(json.dumps(calibrated_report["per_class_cost"], indent=2))
+    print(json.dumps(report["per_class_cost"], indent=2))
 
     if config.use_wandb:
         try:
@@ -149,8 +139,7 @@ def main() -> None:
             )
             metrics = {k: v for k, v in row.items() if isinstance(v, (int, float))}
             metrics |= {
-                f"per_class_cost/{k}": v
-                for k, v in calibrated_report["per_class_cost"].items()
+                f"per_class_cost/{k}": v for k, v in report["per_class_cost"].items()
             }
             run.log(metrics)
             run.summary.update(metrics)

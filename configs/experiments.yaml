@@ -33,7 +33,6 @@ defaults:
     learning_rate: 0.05
     depth: 6
     l2_leaf_reg: 3.0
-  calibrate: true               # temperature fitted on the early-stopping set
   use_wandb: true
   tags: [ladder]
 

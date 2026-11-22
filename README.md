@@ -45,7 +45,6 @@ eventflow/            # the Python package
   features.py         #   causal feature groups (window shares, streaks, time-since-last, …)
   framing.py          #   transition rows: features at t → target event_type[t+1]
   validation.py       #   group split by sequence_id, Log Loss (overall/final/test-like/per-class), error analysis
-  calibration.py      #   temperature scaling of predicted probabilities
   models/             #   NextEventModel interface + CatBoost implementation
   forecasting.py      #   recursive multi-step rollout + generative diagnostics
   experiment.py       #   run_experiment(config) → metrics → wandb; run_seeds / summarize_seeds
@@ -68,8 +67,7 @@ Experiments are defined in [`configs/experiments.yaml`](configs/experiments.yaml
 shared `defaults` are deep-merged into each named experiment (feature ladder
 `E*`, framing ablations `A*`, rollouts `R*`, hyperparameters `H*`). Each run
 trains on all transition rows (respecting `min_position`/`stride`) with early
-stopping on a 5% subset of training sequences, fits a calibration temperature
-on that same subset, scores a held-out sequence group, optionally runs a
+stopping on a 5% subset of training sequences, scores a held-out sequence group, optionally runs a
 recursive rollout evaluation, and logs everything to the `eventflow` wandb
 project plus one row in `results/experiments.csv`.
 
@@ -86,7 +84,6 @@ Validation metrics, all Log Loss:
   test condition and has ~100x more rows than `log_loss_final`.
 - `log_loss_final` — the last transition of each validation sequence only.
 - `log_loss` — every position, including short early histories.
-- `*_calibrated` — the same after temperature scaling.
 
 Baselines (constant marginal, previous-event table) are reported on the same
 rows. wandb also gets per-class costs, a confusion matrix, Log Loss by
@@ -114,8 +111,7 @@ uv run python scripts/train_final.py --experiment H1-depth8 # any YAML experimen
 uv run python scripts/train_final.py --evaluate             # also score the test labels → results/final.csv
 ```
 
-Stage A early-stops on 5% of the training sequences (picks the tree count and
-the temperature); stage B refits on all 6,500 sequences with that tree count.
+Stage A early-stops on 5% of the training sequences (picks the tree count); stage B refits on all 6,500 sequences with that tree count.
 The test labels are read **only** with `--evaluate`: use it once on the model
 you already chose on validation, never to compare candidates.
 

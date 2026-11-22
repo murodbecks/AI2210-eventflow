@@ -152,7 +152,7 @@ class CatBoostNextEvent(NextEventModel):
         The sidecar keeps the global class list (which may include classes the
         booster never saw) so a reloaded model predicts the same columns.
         ``extra`` (JSON-serialisable) is stored under the sidecar's ``extra``
-        key, e.g. the calibration temperature and feature config.
+        key, e.g. the run id and feature config.
         """
         if self.model is None:
             raise RuntimeError("Model is not fitted.")

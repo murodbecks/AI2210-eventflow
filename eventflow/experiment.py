@@ -13,8 +13,8 @@ keeps the protocol identical across runs so results are comparable:
    positions; final and test-like transitions scored separately),
 5. fit with early stopping on a small eval subset drawn from *training*
    sequences (the validation fold is never used for tuning-adjacent
-   decisions); the same eval subset fits the calibration temperature,
-6. metrics (raw + calibrated), baselines, error analysis, feature importance
+   decisions),
+6. metrics, baselines, error analysis, feature importance
    and optional rollout evaluation, logged to wandb (falls back to disabled
    mode when wandb cannot init).
 
@@ -32,7 +32,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from eventflow.calibration import apply_temperature, fit_temperature
 from eventflow.config import ExperimentConfig, FeatureConfig
 from eventflow.features import SENSOR_COLUMNS, build_features_cached
 from eventflow.forecasting import EventSynthesizer, rollout_evaluation
@@ -56,13 +55,9 @@ WANDB_PROJECT = "eventflow"
 # Metrics aggregated across seeds by summarize_seeds (missing ones are skipped).
 SUMMARY_METRICS: tuple[str, ...] = (
     "log_loss_test_like",
-    "log_loss_test_like_calibrated",
     "log_loss_final",
-    "log_loss_final_calibrated",
     "log_loss",
-    "log_loss_calibrated",
     "best_iteration",
-    "temperature",
 )
 
 
@@ -83,7 +78,6 @@ class ExperimentResult:
     classes: list[str]
     run_id: str = ""
     model: object | None = None
-    temperature: float = 1.0
     model_path: str | None = None
     feature_importance: pd.Series | None = None
     val_predictions: pd.DataFrame | None = None
@@ -201,13 +195,8 @@ def fit_with_early_stopping(
     features: pd.DataFrame,
     source: pd.DataFrame,
     train_ids: list[str],
-    classes: list[str],
 ):
-    """Fit on most training sequences, early-stop on the rest, fit temperature.
-
-    Returns ``(model, temperature)``. The temperature is 1.0 when
-    ``config.calibrate`` is off.
-    """
+    """Fit on most training sequences and early-stop on the rest."""
     fit_ids, eval_ids = split_fit_eval(train_ids, config.eval_fraction, config.seed)
     X_fit, y_fit, _, _ = make_transitions(
         features,
@@ -223,11 +212,7 @@ def fit_with_early_stopping(
         min_position=config.min_position,
         stride=config.stride,
     )
-    model = make_model(config).fit(X_fit, y_fit, X_eval, y_eval)
-    temperature = 1.0
-    if config.calibrate:
-        temperature = fit_temperature(model.predict_proba(X_eval), y_eval, classes)
-    return model, temperature
+    return make_model(config).fit(X_fit, y_fit, X_eval, y_eval)
 
 
 def _baselines(
@@ -363,23 +348,9 @@ def run_experiment(
     )
     positions = masked_df.loc[X_val.index, "event_index"]
 
-    model, temperature = fit_with_early_stopping(
-        config, features, masked_df, train_ids, classes
-    )
-    raw_proba = model.predict_proba(X_val)
-    report = log_loss_report(y_val, raw_proba, classes, is_final, positions)
-    val_proba = raw_proba
-    if config.calibrate:
-        val_proba = apply_temperature(raw_proba, temperature)
-        calibrated = log_loss_report(y_val, val_proba, classes, is_final, positions)
-        report |= {
-            f"{key}_calibrated": calibrated[key]
-            for key in ("log_loss", "log_loss_final", "log_loss_test_like")
-            if key in calibrated
-        }
-        # Per-class costs follow the probabilities actually reported.
-        report["per_class_cost"] = calibrated["per_class_cost"]
-    report["temperature"] = temperature
+    model = fit_with_early_stopping(config, features, masked_df, train_ids)
+    val_proba = model.predict_proba(X_val)
+    report = log_loss_report(y_val, val_proba, classes, is_final, positions)
     if getattr(model, "best_iteration_", None) is not None:
         report["best_iteration"] = model.best_iteration_
     report["seed"] = config.seed
@@ -399,7 +370,6 @@ def run_experiment(
         classes=classes,
         run_id=run_id,
         model=model,
-        temperature=temperature,
         val_predictions=val_proba,
         val_y=y_val,
         val_is_final=is_final,
@@ -417,7 +387,6 @@ def run_experiment(
             extra={
                 "run_id": run_id,
                 "experiment": config.name,
-                "temperature": temperature,
                 "feature_config": feature_config.cache_key_fields(),
             },
         )
@@ -448,18 +417,16 @@ def run_experiment(
         run.finish()
 
     logger.info(
-        "[%s seed=%d %s] test_like=%.4f (cal %.4f) final=%.4f all=%.4f "
-        "| prev-event %.4f, constant %.4f | T=%.3f best_iter=%s%s",
+        "[%s seed=%d %s] test_like=%.4f final=%.4f all=%.4f "
+        "| prev-event %.4f, constant %.4f | best_iter=%s%s",
         config.name,
         config.seed,
         run_id,
         report.get("log_loss_test_like", float("nan")),
-        report.get("log_loss_test_like_calibrated", float("nan")),
         report.get("log_loss_final", float("nan")),
         report["log_loss"],
         baselines.get("previous_event_test_like", float("nan")),
         baselines.get("constant_marginal_test_like", float("nan")),
-        temperature,
         report.get("best_iteration"),
         (
             f" [{model.task_type_resolved_}]"
@@ -494,12 +461,8 @@ def results_table(results: list[ExperimentResult]) -> pd.DataFrame:
             "seed": result.config.seed,
             "run_id": result.run_id,
             "log_loss_test_like": result.metrics.get("log_loss_test_like", np.nan),
-            "log_loss_test_like_cal": result.metrics.get(
-                "log_loss_test_like_calibrated", np.nan
-            ),
             "log_loss_final": result.metrics.get("log_loss_final", np.nan),
             "log_loss": result.metrics["log_loss"],
-            "T": result.temperature,
             "best_iter": result.metrics.get("best_iteration", np.nan),
             "prev_event_test_like": result.baselines.get(
                 "previous_event_test_like", np.nan

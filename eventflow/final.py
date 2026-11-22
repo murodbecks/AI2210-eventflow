@@ -4,10 +4,9 @@ Protocol (no validation fold is held out — model selection already happened
 on the seeded validation runs):
 
 1. **Stage A** — fit on 95% of training sequences with early stopping on the
-   other 5%. This picks the number of trees and fits the calibration
-   temperature on rows the model never trained on.
+   other 5%. This picks the number of trees.
 2. **Stage B** — refit on *all* training sequences with that many trees and
-   no eval set. The stage-A temperature is reused.
+   no eval set.
 3. **Predict** — build the same causal features on the test prefixes and score
    the last observed row of each sequence (the row right before the event to
    predict).
@@ -19,7 +18,6 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from eventflow.calibration import apply_temperature
 from eventflow.config import ExperimentConfig, FeatureConfig
 from eventflow.experiment import (
     build_experiment_features,
@@ -43,7 +41,6 @@ class FinalModel:
     """A model refit on all training sequences plus what is needed to serve it."""
 
     model: CatBoostNextEvent
-    temperature: float
     classes: list[str]
     feature_config: FeatureConfig
     n_trees: int
@@ -53,7 +50,6 @@ class FinalModel:
         return {
             "experiment": self.config.name,
             "seed": self.config.seed,
-            "temperature": self.temperature,
             "n_trees": self.n_trees,
             "feature_config": self.feature_config.cache_key_fields(),
             "min_position": self.config.min_position,
@@ -62,7 +58,7 @@ class FinalModel:
 
 
 def train_final_model(config: ExperimentConfig, train_df: pd.DataFrame) -> FinalModel:
-    """Stage A (early stopping + temperature) then stage B (refit on all)."""
+    """Stage A (early stopping) then stage B (refit on all)."""
     classes = sorted(train_df["event_type"].unique().tolist())
     feature_config = resolve_feature_config(config, classes)
     all_ids = list(pd.unique(train_df["sequence_id"]))
@@ -70,9 +66,7 @@ def train_final_model(config: ExperimentConfig, train_df: pd.DataFrame) -> Final
         train_df, config, feature_config, all_ids
     )
 
-    stage_a, temperature = fit_with_early_stopping(
-        config, features, masked_df, all_ids, classes
-    )
+    stage_a = fit_with_early_stopping(config, features, masked_df, all_ids)
     n_trees = int(stage_a.best_iteration_) + 1
 
     X_all, y_all, _, _ = make_transitions(
@@ -87,7 +81,6 @@ def train_final_model(config: ExperimentConfig, train_df: pd.DataFrame) -> Final
     model = CatBoostNextEvent(random_seed=config.seed, **params).fit(X_all, y_all)
     return FinalModel(
         model=model,
-        temperature=temperature,
         classes=classes,
         feature_config=feature_config,
         n_trees=n_trees,
@@ -96,7 +89,7 @@ def train_final_model(config: ExperimentConfig, train_df: pd.DataFrame) -> Final
 
 
 def predict_sequences(
-    model, feature_config: FeatureConfig, df: pd.DataFrame, temperature: float = 1.0
+    model, feature_config: FeatureConfig, df: pd.DataFrame
 ) -> pd.DataFrame:
     """Next-event probabilities for each sequence's last observed event.
 
@@ -105,8 +98,6 @@ def predict_sequences(
     features = build_features_cached(df, feature_config)
     rows = prediction_rows(features, df)
     proba = model.predict_proba(rows)
-    if temperature != 1.0:
-        proba = apply_temperature(proba, temperature)
     proba.index = pd.Index(
         df.loc[rows.index, "sequence_id"].to_numpy(), name="sequence_id"
     )

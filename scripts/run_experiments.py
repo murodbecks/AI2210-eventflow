@@ -142,14 +142,8 @@ def append_results_csv(
             "name": result.config.name,
             "seed": result.config.seed,
             "log_loss_test_like": metrics.get("log_loss_test_like"),
-            "log_loss_test_like_calibrated": metrics.get(
-                "log_loss_test_like_calibrated"
-            ),
             "log_loss_final": metrics.get("log_loss_final"),
-            "log_loss_final_calibrated": metrics.get("log_loss_final_calibrated"),
             "log_loss": metrics["log_loss"],
-            "log_loss_calibrated": metrics.get("log_loss_calibrated"),
-            "temperature": metrics.get("temperature"),
             "best_iteration": metrics.get("best_iteration"),
             "constant_baseline": baselines.get("constant_marginal"),
             "constant_baseline_test_like": baselines.get("constant_marginal_test_like"),

@@ -34,10 +34,38 @@ def set_seed(seed: int = SEED) -> None:
 
     try:
         check_random_state(seed)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - seeding must never crash a run
         print(f"sklearn random state warning: {exc}")
 
     print(f"✅ All seeds set to {seed}. Reproducibility mode: ON")
+
+
+def resolve_thread_count(thread_count: int) -> int:
+    """Map ``-1`` to the CPUs this process may run on.
+
+    A library's own ``-1`` (CatBoost, torch) counts every core of the machine, which on a shared
+    Slurm node is far more than the job's allocation and makes parallel array
+    tasks fight over cores. The CPU affinity mask respects the allocation.
+    """
+    if thread_count != -1:
+        return thread_count
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:  # not available on macOS / Windows
+        return -1
+
+
+def gpu_allocated() -> bool:
+    """Whether a visible GPU is ours to use.
+
+    Outside Slurm, anything visible is fair game. Inside a Slurm job, only
+    GPUs requested with ``--gres`` count: this cluster does not hide the
+    node's other GPUs, so a job without an allocation would otherwise borrow
+    one that belongs to someone else's job.
+    """
+    if "SLURM_JOB_ID" not in os.environ:
+        return True
+    return os.environ.get("SLURM_GPUS_ON_NODE", "0") not in ("", "0")
 
 
 def timestamp() -> str:

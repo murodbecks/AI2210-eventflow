@@ -35,7 +35,9 @@ from eventflow.config import ExperimentConfig, FeatureConfig
 from eventflow.features import SENSOR_COLUMNS, build_features_cached
 from eventflow.forecasting import EventSynthesizer, rollout_evaluation
 from eventflow.framing import make_transitions
+from eventflow.models.base import NextEventModel, SequenceContext
 from eventflow.models.catboost_model import CatBoostNextEvent
+from eventflow.models.sequence import RecurrentNextEvent
 from eventflow.tracking import (
     WANDB_ENTITY,
     WANDB_PROJECT,
@@ -96,10 +98,43 @@ class ExperimentResult:
     rollout: dict | None = None
 
 
-def make_model(config: ExperimentConfig):
-    if config.model_name == "catboost":
-        return CatBoostNextEvent(random_seed=config.seed, **config.model)
-    raise ValueError(f"Unknown model_name: {config.model_name}")
+# model_name -> (family, extra constructor kwargs). The family selects the
+# model's param defaults in configs/experiments.yaml (``model_defaults``).
+MODEL_REGISTRY: dict[str, tuple[str, dict]] = {
+    "catboost": ("catboost", {}),
+    "rnn": ("rnn", {"cell": "rnn"}),
+    "gru": ("rnn", {"cell": "gru"}),
+    "lstm": ("rnn", {"cell": "lstm"}),
+}
+MODEL_CLASSES: dict[str, type[NextEventModel]] = {
+    "catboost": CatBoostNextEvent,
+    "rnn": RecurrentNextEvent,
+}
+
+
+def model_family(model_name: str) -> str:
+    if model_name not in MODEL_REGISTRY:
+        raise ValueError(
+            f"Unknown model_name: {model_name!r}; choose from {list(MODEL_REGISTRY)}"
+        )
+    return MODEL_REGISTRY[model_name][0]
+
+
+def make_model(config: ExperimentConfig, params: dict | None = None) -> NextEventModel:
+    """Instantiate the configured model (``params`` overrides ``config.model``)."""
+    family = model_family(config.model_name)
+    fixed = MODEL_REGISTRY[config.model_name][1]
+    kwargs = fixed | dict(config.model if params is None else params)
+    return MODEL_CLASSES[family](random_seed=config.seed, **kwargs)
+
+
+def model_history(
+    model: NextEventModel, source: pd.DataFrame, features: pd.DataFrame
+) -> SequenceContext | None:
+    """The full event history for sequence models (``None`` for tabular ones)."""
+    if not getattr(model, "uses_history", False):
+        return None
+    return SequenceContext(events=source, features=features)
 
 
 def apply_sensor_dropout(
@@ -210,7 +245,14 @@ def fit_with_early_stopping(
         min_position=config.min_position,
         stride=config.stride,
     )
-    return make_model(config).fit(X_fit, y_fit, X_eval, y_eval)
+    model = make_model(config)
+    return model.fit(
+        X_fit,
+        y_fit,
+        X_eval,
+        y_eval,
+        history=model_history(model, source, features),
+    )
 
 
 def _baselines(
@@ -291,6 +333,19 @@ def _log_to_wandb(run, result: ExperimentResult) -> None:
     if result.rollout is not None:
         scalars |= {f"rollout/{k}": v for k, v in result.rollout["metrics"].items()}
         run.log({"rollout/per_horizon_ll": result.rollout["per_horizon_ll"]})
+    epochs = getattr(result.model, "history_", None) or []
+    if epochs:
+        run.define_metric("epoch/*", step_metric="epoch/epoch")
+    for record in epochs:
+        # Per-epoch training curves of neural models (line charts in wandb).
+        run.log(
+            {
+                f"epoch/{key}": value
+                for key, value in record.items()
+                if key != "epoch" and _is_scalar(value)
+            }
+            | {"epoch/epoch": record["epoch"]}
+        )
     run.log(scalars)
 
     tables = {}
@@ -354,7 +409,9 @@ def run_experiment(
     positions = masked_df.loc[X_val.index, "event_index"]
 
     model = fit_with_early_stopping(config, features, masked_df, train_ids)
-    val_proba = model.predict_proba(X_val)
+    val_proba = model.predict_proba(
+        X_val, history=model_history(model, masked_df, features)
+    )
     report = log_loss_report(y_val, val_proba, classes, is_final, positions)
     if getattr(model, "best_iteration_", None) is not None:
         report["best_iteration"] = model.best_iteration_
@@ -388,7 +445,7 @@ def run_experiment(
 
     if config.save_model and hasattr(model, "save"):
         stem = run_name(config.name, config.seed, context["features_version"])
-        path = _resolve_path(config.model_dir) / f"{stem}-{run_id}.cbm"
+        path = _resolve_path(config.model_dir) / f"{stem}-{run_id}{model.file_suffix}"
         model.save(
             path,
             extra={

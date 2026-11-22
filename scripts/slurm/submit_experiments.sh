@@ -8,6 +8,7 @@
 #   scripts/slurm/submit_experiments.sh --tag hyperparam --seeds 42,43
 #   scripts/slurm/submit_experiments.sh --only H1-depth8 -- --mem=64G --time=04:00:00
 #   DRY_RUN=1 scripts/slurm/submit_experiments.sh --only E5-full   # print, don't submit
+#   MAX_PARALLEL=2 scripts/slurm/submit_experiments.sh --tag sequence  # <= 2 tasks at once
 #
 # Tasks run independently (in parallel when the cluster allows). They share
 # one wandb group per experiment ("<name>@fv<version>"), so there is nothing
@@ -44,7 +45,11 @@ if ! git diff --quiet HEAD -- eventflow scripts configs; then
 fi
 
 mkdir -p logs/slurm
-cmd=(sbatch --array="0-$((n_tasks - 1))" "${sbatch_args[@]}" scripts/slurm/experiment.sbatch "${select_args[@]}")
+array="0-$((n_tasks - 1))"
+if [[ -n "${MAX_PARALLEL:-}" ]]; then
+    array="${array}%${MAX_PARALLEL}"  # Slurm array throttle
+fi
+cmd=(sbatch --array="${array}" "${sbatch_args[@]}" scripts/slurm/experiment.sbatch "${select_args[@]}")
 echo "${n_tasks} task(s): ${cmd[*]}"
 if [[ -n "${DRY_RUN:-}" ]]; then
     exit 0

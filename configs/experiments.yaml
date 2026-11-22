@@ -1,8 +1,11 @@
 # Experiment definitions for scripts/run_experiments.py
 #
 # Structure:
-#   defaults  – shared settings, deep-merged into every experiment
-#   experiments – per-experiment overrides (name -> nested keys of ExperimentConfig)
+#   defaults       – shared settings, deep-merged into every experiment
+#   model_defaults – model params per model family ("catboost", "rnn"), merged
+#                    under each experiment's own `model` block. model_name
+#                    catboost -> catboost; rnn / gru / lstm -> rnn.
+#   experiments    – per-experiment overrides (name -> nested keys of ExperimentConfig)
 #
 # Feature groups: last_events, streaks, window_shares, time_since_last,
 # rows_since_last, gaps, expanding, event_context, system, sensors
@@ -36,15 +39,32 @@ defaults:
   stride: 1
   n_val_sequences: 500
   eval_fraction: 0.05
-  model:
+  model_name: catboost
+  use_wandb: true
+  baseline: E6-rows-since       # paired-delta reference in scripts/summarize.py
+  tags: [ladder]
+
+model_defaults:
+  catboost:
     iterations: 3000            # cap; early stopping picks the real count
     early_stopping_rounds: 100
     learning_rate: 0.05
     depth: 6
     l2_leaf_reg: 3.0
-  use_wandb: true
-  baseline: E6-rows-since       # paired-delta reference in scripts/summarize.py
-  tags: [ladder]
+  # Autoregressive recurrent models (eventflow/models/sequence.py). They read
+  # the raw event history; `features` only matter with use_features: true.
+  rnn:
+    hidden_size: 128
+    num_layers: 2
+    emb_dim: 16
+    dropout: 0.2
+    use_features: false
+    lr: 0.001
+    weight_decay: 0.0001
+    batch_size: 64
+    max_epochs: 40              # cosine LR horizon and epoch cap
+    patience: 5                 # early stopping on the 5% eval sequences
+    grad_clip: 1.0
 
 experiments:
   # ---- feature ladder: add one group family at a time ----
@@ -130,3 +150,31 @@ experiments:
     model:
       l2_leaf_reg: 6.0
     tags: [hyperparam]
+
+  # ---- autoregressive sequence models (phase 1: vanilla RNN) ----
+  # One causal pass per sequence: loss at every transition row (min_position
+  # still applies to the loss; events before it are read as context).
+  S1-rnn:
+    model_name: rnn
+    tags: [sequence]
+
+  # Hybrid: the RNN also reads the numeric engineered features (the default
+  # E6 feature set) at every step.
+  S2-rnn-hybrid:
+    model_name: rnn
+    model:
+      use_features: true
+    tags: [sequence]
+
+  # ---- phase 2: gated cells, same inputs and budget as S2 (the winner) ----
+  S3-gru-hybrid:
+    model_name: gru
+    model:
+      use_features: true
+    tags: [sequence]
+
+  S4-lstm-hybrid:
+    model_name: lstm
+    model:
+      use_features: true
+    tags: [sequence]

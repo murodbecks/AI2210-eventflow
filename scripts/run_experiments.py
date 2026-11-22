@@ -45,6 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from eventflow.config import ExperimentConfig, FeatureConfig
 from eventflow.experiment import (
     ExperimentResult,
+    model_family,
     results_table,
     run_experiment,
     summarize_seeds,
@@ -63,9 +64,13 @@ SMOKE_OVERRIDES = {
     "sequence_subsample": 300,
     "n_val_sequences": 40,
     "stride": 1,
-    "model": {"iterations": 150, "learning_rate": 0.1},
     "use_wandb": False,
     "rollout": {"horizon": 10, "n_samples": 3, "max_prefixes": 20},
+}
+# Smoke model settings per model family (see experiment.MODEL_REGISTRY).
+SMOKE_MODEL_OVERRIDES = {
+    "catboost": {"iterations": 150, "learning_rate": 0.1},
+    "rnn": {"max_epochs": 2, "hidden_size": 32},
 }
 
 
@@ -90,12 +95,21 @@ def build_configs(
 ) -> dict[str, ExperimentConfig]:
     spec = load_spec(yaml_path)
     defaults = spec.get("defaults", {})
+    model_defaults = spec.get("model_defaults", {})
     configs = {}
     for name, overrides in spec.get("experiments", {}).items():
         settings = deep_merge(defaults, overrides or {})
+        # Model params: the family's defaults, then the experiment's own.
+        family = model_family(settings.get("model_name", "catboost"))
+        settings["model"] = deep_merge(
+            model_defaults.get(family, {}), settings.get("model") or {}
+        )
         has_rollout = bool(settings.get("rollout"))
         if smoke:
             settings = deep_merge(settings, SMOKE_OVERRIDES)
+            settings["model"] = deep_merge(
+                settings["model"], SMOKE_MODEL_OVERRIDES.get(family, {})
+            )
             # Smoke rollout settings only shrink experiments that roll out.
             if not has_rollout:
                 settings["rollout"] = None
@@ -166,7 +180,7 @@ def main() -> None:
             rollout = "rollout" if cfg.rollout else "-"
             baseline = cfg.baseline if cfg.baseline not in (None, name) else "-"
             print(
-                f"{name:22s} [{tags:10s}] vs={baseline:10s} "
+                f"{name:22s} {cfg.model_name:8s} [{tags:10s}] vs={baseline:10s} "
                 f"rollout={rollout:7s} groups={groups}"
             )
         return

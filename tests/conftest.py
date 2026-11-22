@@ -2,6 +2,64 @@ import numpy as np
 import pandas as pd
 import pytest
 
+SYNTHETIC_CLASSES = ("A", "B", "C")
+
+
+def make_event_df(
+    seed: int = 0, n_sequences: int = 3, length: int = 12
+) -> pd.DataFrame:
+    """Small synthetic EventFlow-like frame with shuffled row order."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for s in range(n_sequences):
+        for t in range(length):
+            rows.append(
+                {
+                    "sequence_id": f"S{s}",
+                    "event_index": t,
+                    "timestamp": 0.5 * (t + 1) + rng.uniform(0, 0.1),
+                    "event_type": SYNTHETIC_CLASSES[
+                        rng.integers(0, len(SYNTHETIC_CLASSES))
+                    ],
+                    "subsystem": ["Power", "Cooling", "Motor"][s % 3],
+                    "severity": int(rng.integers(0, 3)),
+                    "shift_code": int(t % 2),
+                    "operator_group": f"G{t % 2}",
+                    "device_family": f"F{s}",
+                    "firmware_channel": "FW1",
+                    "load_reading": rng.uniform(0, 1) if t % 4 else np.nan,
+                    "temperature_reading": rng.uniform(0, 1),
+                    "temp_probe_b": rng.uniform(0, 1),
+                    "vibration_reading": rng.uniform(0, 1),
+                    "vibration_probe_b": rng.uniform(0, 1),
+                    "pressure_reading": rng.uniform(0, 1),
+                    "power_draw": rng.uniform(0, 1),
+                    "coolant_flow": rng.uniform(0, 1),
+                    "control_signal": rng.uniform(0, 1),
+                    "ambient_index": rng.uniform(-1, 1),
+                    "efficiency_estimate": rng.uniform(0, 1),
+                    "acoustic_level": rng.uniform(0, 1),
+                    "telemetry_ch_1": rng.uniform(-1, 1),
+                    "telemetry_ch_2": rng.uniform(-1, 1),
+                    "telemetry_ch_3": rng.uniform(-1, 1),
+                    "telemetry_ch_4": rng.uniform(-1, 1),
+                }
+            )
+    df = pd.DataFrame(rows)
+    # Shuffled row order: feature builders must restore order internally.
+    return df.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+
+
+@pytest.fixture
+def synth_factory():
+    """Factory fixture for synthetic event frames with custom seeds/sizes."""
+    return make_event_df
+
+
+@pytest.fixture
+def event_df() -> pd.DataFrame:
+    return make_event_df()
+
 
 @pytest.fixture
 def train_df() -> pd.DataFrame:

@@ -47,7 +47,22 @@ uv run pytest -m data       # dataset contract tests; requires data/ CSVs
 
 The data tests use only the train and unlabeled test CSVs, never the final test labels.
 
+## Modeling
+
+All models implement `fit(histories)` / `predict_proba(histories)` over raw event
+histories; `eventflow/evaluate.py` is the metrics library. Train from the CLI:
+
+```bash
+uv run python -m eventflow.main --model catboost                      # fit + validation report -> results/catboost.json
+uv run python -m eventflow.main --model marginal                      # baseline check (~2.64)
+uv run python -m eventflow.main --model catboost --test               # final: test predictions
+uv run python -m eventflow.main --model catboost --test --score-test  # + final test Log Loss
+```
+
+Model selection happens on validation only; the test labels are final
+evaluation, read only through `--score-test`.
+
 ## Team Members
 - Faiz Rizki Ramadhan
-- Mohammed Ibrahim Awad 
+- Mohammed Ibrahim Awad
 - Abror Shopulatov

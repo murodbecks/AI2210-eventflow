@@ -2,6 +2,7 @@
 data/*.csv
 
 playground.ipynb
+assets/*.html
 
 # agents
 .opencode/
@@ -19,6 +20,9 @@ playground.ipynb
 __pycache__/
 *.py[codz]
 *$py.class
+.pytest_cache/
+.ruff_cache/
+catboost_info/
 
 # Environments
 .env

@@ -39,3 +39,26 @@ uv.lock           # locked dependencies — commit changes to it
 - **Branching**: for experimental work (or anything involving substantial changes), switch to the team member's personal branch — `faiz`, `ibrahim`, or `abror` (pick the one matching who you're working with) — and commit/push there. Do **not** commit experimental work directly to `main` unless the user explicitly says so. Small fixes (typos, config, docs) may go straight to `main`.
 - **Data**: CSVs in `data/` are git-ignored; never commit them or the test labels.
 - Keep changes consistent with existing code style.
+
+## Design decisions
+
+The codebase should stay **clear, concise, and hackable** — one obvious place for each concern, no speculative infrastructure. The module roles below are **binding for all future work** (agents and humans); when in doubt, re-read them before adding code:
+
+| Module | Role | Hard limits |
+|---|---|---|
+| `modeling.py` | Model classes only: `NextEventModel` interface (`fit`/`predict_proba` over raw histories), each model's own framing/lag **generation**, registry (`make_model`). | No metrics, no splits, no CLI, no data loading. Plain missing-value filling is NOT model code — it belongs to `processing.DataProcessor`. Model-specific glue is allowed only when it is part of generating the model's own features (e.g. the `START` token for missing lags). |
+| `main.py` | The **only** entry point that trains: CLIs, data loading, split orchestration, fitting, validation reporting, and the final test protocol (`--test`, `--score-test`). | No metric implementations — import them from `evaluate`. |
+| `evaluate.py` | Evaluation **library** only: splits, Log Loss (and future accuracy/F1-style helpers), prediction formats (`predict_next_proba`), final test scoring (`score_test`). | Never fits a model, never loads datasets, no CLI. |
+| `processing.py` | Fitted, model-agnostic sklearn-style preprocessing (impute/scale/encode, expert features). | No model knowledge — usable by any model via `main.py`. |
+| `utils.py` | Generic constants/helpers only (seeds, paths, timestamps). | No model logic, no evaluation logic, no frame transformations. |
+
+- **No premature infrastructure.** No experiment trackers, YAML config systems, feature caches, or runner frameworks until a concrete need appears. A ~200-line module beats a 10-file package nobody can hold in their head.
+- **Rule of three for shared helpers.** Duplicating a 3-line trick next to its two users beats a premature shared module; extract only once 2+ models genuinely need the same thing.
+- **Baselines are models too** — they implement the same interface, so any evaluation path works with them for free.
+- **Val for decisions, test once at the end.** All model selection/tuning uses validation splits from the training data. The test labels are read only through `main.py --test --score-test`.
+
+## Compute
+
+- Heavy training/evaluation runs on the **MBZUAI HPC cluster**, not locally (see the `mbzuai-hpc-guide` skill). Login nodes are scheduling-only — never run training there; inside `salloc`, always wrap work in `srun` (a bare `salloc ... bash script.sh` runs on the login node!).
+- The cluster working copy lives at `~/AI2210-eventflow` (a `git` clone); mirror code changes there with `rsync` before each run, and reuse the `data/` CSVs already on the cluster.
+- Agents never commit or push unless the user explicitly asks; show the diff first.

@@ -122,8 +122,9 @@ uv run python scripts/run_experiments.py --smoke --only E1-core  # minutes-fast 
 ```
 
 Don't run full experiments on the login node: submit them to Slurm. Each
-(experiment, seed) becomes one array task (defaults: `ws-ia`, 16 CPUs, 32 GB,
-2 h; extra sbatch flags go after `--`):
+(experiment, seed) becomes one array task (defaults: `ws-ia`, 8 CPUs, 32 GB,
+2 h; `ws-ia` allows 24 CPUs per user, so 3 tasks run at once; extra sbatch
+flags go after `--`):
 
 ```bash
 scripts/slurm/submit_experiments.sh --only E5-full,X2-rows-since

@@ -13,8 +13,8 @@ keeps the protocol identical across runs so results are comparable:
    positions; final and test-like transitions scored separately),
 5. fit with early stopping on a small eval subset drawn from *training*
    sequences (the validation fold is never used for tuning-adjacent
-   decisions); the same eval subset fits the calibration temperature,
-6. metrics (raw + calibrated), baselines, error analysis, feature importance
+   decisions),
+6. metrics, baselines, error analysis, feature importance
    and optional rollout evaluation, logged to wandb (falls back to disabled
    mode when wandb cannot init).
 
@@ -25,20 +25,27 @@ difference between experiments is bigger than seed noise.
 
 import hashlib
 import logging
-import secrets
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from eventflow.calibration import apply_temperature, fit_temperature
 from eventflow.config import ExperimentConfig, FeatureConfig
 from eventflow.features import SENSOR_COLUMNS, build_features_cached
 from eventflow.forecasting import EventSynthesizer, rollout_evaluation
 from eventflow.framing import make_transitions
 from eventflow.models.catboost_model import CatBoostNextEvent
-from eventflow.utils import TRAIN_DATA_PATH, set_seed, timestamp
+from eventflow.tracking import (
+    WANDB_ENTITY,
+    WANDB_PROJECT,
+    config_fingerprint,
+    group_name,
+    make_run_id,
+    run_context,
+    run_name,
+)
+from eventflow.utils import TRAIN_DATA_PATH, set_seed
 from eventflow.validation import (
     TEST_MIN_POSITION,
     confusion_counts,
@@ -51,18 +58,12 @@ from eventflow.validation import (
 
 logger = logging.getLogger(__name__)
 
-WANDB_PROJECT = "eventflow"
-
 # Metrics aggregated across seeds by summarize_seeds (missing ones are skipped).
 SUMMARY_METRICS: tuple[str, ...] = (
     "log_loss_test_like",
-    "log_loss_test_like_calibrated",
     "log_loss_final",
-    "log_loss_final_calibrated",
     "log_loss",
-    "log_loss_calibrated",
     "best_iteration",
-    "temperature",
 )
 
 
@@ -82,8 +83,8 @@ class ExperimentResult:
     metrics: dict
     classes: list[str]
     run_id: str = ""
+    context: dict = field(default_factory=dict)
     model: object | None = None
-    temperature: float = 1.0
     model_path: str | None = None
     feature_importance: pd.Series | None = None
     val_predictions: pd.DataFrame | None = None
@@ -99,15 +100,6 @@ def make_model(config: ExperimentConfig):
     if config.model_name == "catboost":
         return CatBoostNextEvent(random_seed=config.seed, **config.model)
     raise ValueError(f"Unknown model_name: {config.model_name}")
-
-
-def make_run_id() -> str:
-    """Unique per-run id: GST timestamp plus a short random suffix.
-
-    The suffix keeps ids unique when several runs start within one second.
-    Only letters, digits, ``_`` and ``-``, so it is a valid wandb run id.
-    """
-    return f"{timestamp()}-{secrets.token_hex(3)}"
 
 
 def apply_sensor_dropout(
@@ -201,13 +193,8 @@ def fit_with_early_stopping(
     features: pd.DataFrame,
     source: pd.DataFrame,
     train_ids: list[str],
-    classes: list[str],
 ):
-    """Fit on most training sequences, early-stop on the rest, fit temperature.
-
-    Returns ``(model, temperature)``. The temperature is 1.0 when
-    ``config.calibrate`` is off.
-    """
+    """Fit on most training sequences and early-stop on the rest."""
     fit_ids, eval_ids = split_fit_eval(train_ids, config.eval_fraction, config.seed)
     X_fit, y_fit, _, _ = make_transitions(
         features,
@@ -223,11 +210,7 @@ def fit_with_early_stopping(
         min_position=config.min_position,
         stride=config.stride,
     )
-    model = make_model(config).fit(X_fit, y_fit, X_eval, y_eval)
-    temperature = 1.0
-    if config.calibrate:
-        temperature = fit_temperature(model.predict_proba(X_eval), y_eval, classes)
-    return model, temperature
+    return make_model(config).fit(X_fit, y_fit, X_eval, y_eval)
 
 
 def _baselines(
@@ -264,21 +247,27 @@ def _baselines(
     return baselines
 
 
-def _wandb_init(config: ExperimentConfig, run_id: str, job_type: str = "experiment"):
+def _wandb_init(
+    config: ExperimentConfig, run_id: str, context: dict, job_type: str = "experiment"
+):
     if not config.use_wandb:
         return None
     try:
         import wandb
 
+        version = context["features_version"]
         return wandb.init(
+            entity=WANDB_ENTITY,
             project=WANDB_PROJECT,
             id=run_id,
-            name=f"{config.name}-{run_id}",
-            group=config.group,
+            name=run_name(config.name, config.seed, version),
+            group=config.group or group_name(config.name, version),
             job_type=job_type,
-            config=config.to_dict() | {"run_id": run_id},
-            tags=list(config.tags) or None,
-            reinit=True,
+            config=config.to_dict()
+            | context
+            | {"run_id": run_id, "config_fp": config_fingerprint(config.to_dict())},
+            tags=[*config.tags, f"fv{version}", context["author"]],
+            reinit="finish_previous",
         )
     except Exception as exc:  # wandb may fail for many reasons; never block training  # noqa: BLE001
         logger.warning("wandb unavailable (%s); logging disabled.", exc)
@@ -327,6 +316,7 @@ def run_experiment(
 ) -> ExperimentResult:
     """Run one experiment end-to-end and return its result object."""
     run_id = make_run_id()
+    context = run_context()
     set_seed(config.seed)
     if df is None:
         df = pd.read_csv(_resolve_path(TRAIN_DATA_PATH))
@@ -363,23 +353,9 @@ def run_experiment(
     )
     positions = masked_df.loc[X_val.index, "event_index"]
 
-    model, temperature = fit_with_early_stopping(
-        config, features, masked_df, train_ids, classes
-    )
-    raw_proba = model.predict_proba(X_val)
-    report = log_loss_report(y_val, raw_proba, classes, is_final, positions)
-    val_proba = raw_proba
-    if config.calibrate:
-        val_proba = apply_temperature(raw_proba, temperature)
-        calibrated = log_loss_report(y_val, val_proba, classes, is_final, positions)
-        report |= {
-            f"{key}_calibrated": calibrated[key]
-            for key in ("log_loss", "log_loss_final", "log_loss_test_like")
-            if key in calibrated
-        }
-        # Per-class costs follow the probabilities actually reported.
-        report["per_class_cost"] = calibrated["per_class_cost"]
-    report["temperature"] = temperature
+    model = fit_with_early_stopping(config, features, masked_df, train_ids)
+    val_proba = model.predict_proba(X_val)
+    report = log_loss_report(y_val, val_proba, classes, is_final, positions)
     if getattr(model, "best_iteration_", None) is not None:
         report["best_iteration"] = model.best_iteration_
     report["seed"] = config.seed
@@ -398,8 +374,8 @@ def run_experiment(
         metrics=report,
         classes=classes,
         run_id=run_id,
+        context=context,
         model=model,
-        temperature=temperature,
         val_predictions=val_proba,
         val_y=y_val,
         val_is_final=is_final,
@@ -411,13 +387,15 @@ def run_experiment(
         result.feature_importance = model.feature_importance()
 
     if config.save_model and hasattr(model, "save"):
-        path = _resolve_path(config.model_dir) / f"{config.name}-{run_id}.cbm"
+        stem = run_name(config.name, config.seed, context["features_version"])
+        path = _resolve_path(config.model_dir) / f"{stem}-{run_id}.cbm"
         model.save(
             path,
             extra={
                 "run_id": run_id,
                 "experiment": config.name,
-                "temperature": temperature,
+                "features_version": context["features_version"],
+                "git_commit": context["git_commit"],
                 "feature_config": feature_config.cache_key_fields(),
             },
         )
@@ -442,24 +420,22 @@ def run_experiment(
             **rollout_params,
         )
 
-    run = _wandb_init(config, run_id)
+    run = _wandb_init(config, run_id, context)
     if run is not None:
         _log_to_wandb(run, result)
         run.finish()
 
     logger.info(
-        "[%s seed=%d %s] test_like=%.4f (cal %.4f) final=%.4f all=%.4f "
-        "| prev-event %.4f, constant %.4f | T=%.3f best_iter=%s%s",
+        "[%s seed=%d %s] test_like=%.4f final=%.4f all=%.4f "
+        "| prev-event %.4f, constant %.4f | best_iter=%s%s",
         config.name,
         config.seed,
         run_id,
         report.get("log_loss_test_like", float("nan")),
-        report.get("log_loss_test_like_calibrated", float("nan")),
         report.get("log_loss_final", float("nan")),
         report["log_loss"],
         baselines.get("previous_event_test_like", float("nan")),
         baselines.get("constant_marginal_test_like", float("nan")),
-        temperature,
         report.get("best_iteration"),
         (
             f" [{model.task_type_resolved_}]"
@@ -476,10 +452,14 @@ def run_seeds(
     df: pd.DataFrame | None = None,
     group: str | None = None,
 ) -> list[ExperimentResult]:
-    """Run ``config`` once per seed; all runs share one wandb group."""
+    """Run ``config`` once per seed.
+
+    Seeds share the default wandb group ``<name>@fv<version>`` (pass ``group``
+    to override), so they aggregate with earlier runs of the same experiment.
+    """
     if df is None:
         df = pd.read_csv(_resolve_path(TRAIN_DATA_PATH))
-    group = group or f"{config.name}-{make_run_id()}"
+    group = group or config.group
     return [
         run_experiment(replace(config, seed=seed, group=group), df=df) for seed in seeds
     ]
@@ -494,12 +474,8 @@ def results_table(results: list[ExperimentResult]) -> pd.DataFrame:
             "seed": result.config.seed,
             "run_id": result.run_id,
             "log_loss_test_like": result.metrics.get("log_loss_test_like", np.nan),
-            "log_loss_test_like_cal": result.metrics.get(
-                "log_loss_test_like_calibrated", np.nan
-            ),
             "log_loss_final": result.metrics.get("log_loss_final", np.nan),
             "log_loss": result.metrics["log_loss"],
-            "T": result.temperature,
             "best_iter": result.metrics.get("best_iteration", np.nan),
             "prev_event_test_like": result.baselines.get(
                 "previous_event_test_like", np.nan

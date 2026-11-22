@@ -2,10 +2,15 @@
 
 Every experiment runs once per seed (default: the YAML's top-level ``seeds``,
 3 seeds). Each seed changes the validation split, the early-stopping subset
-and the model seed. Every run becomes one wandb run (unless --no-wandb), with
-the seeds of an experiment sharing a wandb group, and one row in the results
-CSV. A mean ± std summary per experiment is printed and appended to the
-summary CSV, so the experiment log required by the project spec builds itself.
+and the model seed. Each (experiment, seed) pair is one *task*; every task
+
+- becomes one wandb run ``<experiment>@fv<version>-s<seed>`` in group
+  ``<experiment>@fv<version>`` of the shared team project (unless --no-wandb),
+- writes one record ``results/runs/<run name>-<run id>.json`` with metrics,
+  config and provenance (git commit, dirty flag, author, host, Slurm ids).
+
+Compare experiments with ``scripts/summarize.py``, which aggregates all
+records (mean ± std, paired delta vs each experiment's ``baseline``).
 
 Usage:
     uv run python scripts/run_experiments.py --list
@@ -15,16 +20,21 @@ Usage:
     uv run python scripts/run_experiments.py --seeds 42         # one seed only
     uv run python scripts/run_experiments.py --smoke --only E1  # quick sanity run
 
+    # Slurm array support (see scripts/slurm/submit_experiments.sh):
+    uv run python scripts/run_experiments.py --only E5-full,E6-rows-since --count-tasks
+    uv run python scripts/run_experiments.py --only E5-full,E6-rows-since --task-index 3
+
 --smoke shrinks every experiment (subsample, fewer iterations, wandb off) so
 the full pipeline can be verified in minutes; feature-group definitions are
-kept so the smoke run exercises the same code paths.
+kept so the smoke run exercises the same code paths. Smoke runs write no
+records, so they never mix with real results.
 """
 
 import argparse
 import copy
-import datetime
 import logging
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
@@ -35,11 +45,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from eventflow.config import ExperimentConfig, FeatureConfig
 from eventflow.experiment import (
     ExperimentResult,
-    make_run_id,
     results_table,
-    run_seeds,
+    run_experiment,
     summarize_seeds,
 )
+from eventflow.features import FEATURES_VERSION
+from eventflow.tracking import RUNS_DIR, write_run_record
 from eventflow.utils import SEED, TRAIN_DATA_PATH
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -47,8 +58,6 @@ logger = logging.getLogger("run_experiments")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "configs" / "experiments.yaml"
-DEFAULT_RESULTS = REPO_ROOT / "results" / "experiments.csv"
-DEFAULT_SUMMARY = REPO_ROOT / "results" / "experiments_summary.csv"
 
 SMOKE_OVERRIDES = {
     "sequence_subsample": 300,
@@ -118,64 +127,9 @@ def select(configs: dict, only: str | None, tag: str | None) -> dict:
     return selected
 
 
-def _append_csv(frame: pd.DataFrame, path: Path, leading: list[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        frame = pd.concat([pd.read_csv(path), frame], ignore_index=True)
-    # Keep identifying columns first even for CSVs created before they existed.
-    leading = [c for c in leading if c in frame.columns]
-    frame = frame[leading + [c for c in frame.columns if c not in leading]]
-    frame.to_csv(path, index=False)
-
-
-def append_results_csv(
-    results: list[ExperimentResult], path: Path, batch_id: str
-) -> None:
-    now = datetime.datetime.now().isoformat(timespec="seconds")
-    rows = []
-    for result in results:
-        metrics, baselines = result.metrics, result.baselines
-        row = {
-            "timestamp": now,
-            "run_id": result.run_id,
-            "batch_id": batch_id,
-            "name": result.config.name,
-            "seed": result.config.seed,
-            "log_loss_test_like": metrics.get("log_loss_test_like"),
-            "log_loss_test_like_calibrated": metrics.get(
-                "log_loss_test_like_calibrated"
-            ),
-            "log_loss_final": metrics.get("log_loss_final"),
-            "log_loss_final_calibrated": metrics.get("log_loss_final_calibrated"),
-            "log_loss": metrics["log_loss"],
-            "log_loss_calibrated": metrics.get("log_loss_calibrated"),
-            "temperature": metrics.get("temperature"),
-            "best_iteration": metrics.get("best_iteration"),
-            "constant_baseline": baselines.get("constant_marginal"),
-            "constant_baseline_test_like": baselines.get("constant_marginal_test_like"),
-            "previous_event_baseline": baselines.get("previous_event"),
-            "previous_event_baseline_test_like": baselines.get(
-                "previous_event_test_like"
-            ),
-            "n_val_rows": metrics.get("n"),
-            "n_val_final": metrics.get("n_final"),
-            "n_val_test_like": metrics.get("n_test_like"),
-        }
-        if result.rollout is not None:
-            row |= {f"rollout/{k}": v for k, v in result.rollout["metrics"].items()}
-        rows.append(row)
-    _append_csv(
-        pd.DataFrame(rows), path, ["timestamp", "run_id", "batch_id", "name", "seed"]
-    )
-    logger.info("Appended %d rows to %s", len(rows), path)
-
-
-def append_summary_csv(summary: pd.DataFrame, path: Path, batch_id: str) -> None:
-    frame = summary.reset_index()
-    frame.insert(0, "batch_id", batch_id)
-    frame.insert(0, "timestamp", datetime.datetime.now().isoformat(timespec="seconds"))
-    _append_csv(frame, path, ["timestamp", "batch_id", "name", "n_seeds"])
-    logger.info("Appended %d summary rows to %s", len(frame), path)
+def make_tasks(selected: dict, seeds: list[int]) -> list[tuple[str, int]]:
+    """Every (experiment, seed) pair, experiment-major (array task order)."""
+    return [(name, seed) for name in selected for seed in seeds]
 
 
 def main() -> None:
@@ -186,48 +140,77 @@ def main() -> None:
     parser.add_argument("--seeds", help="Comma-separated seeds (default: YAML seeds)")
     parser.add_argument("--smoke", action="store_true", help="Fast sanity settings")
     parser.add_argument("--no-wandb", action="store_true", help="Disable wandb logging")
-    parser.add_argument("--results", type=Path, default=DEFAULT_RESULTS)
-    parser.add_argument("--summary", type=Path, default=DEFAULT_SUMMARY)
+    parser.add_argument(
+        "--runs-dir", type=Path, default=RUNS_DIR, help="Where run records go"
+    )
     parser.add_argument("--list", action="store_true", help="List experiments and exit")
+    parser.add_argument(
+        "--count-tasks",
+        action="store_true",
+        help="Print the number of (experiment, seed) tasks and exit",
+    )
+    parser.add_argument(
+        "--task-index",
+        type=int,
+        help="Run only the i-th (experiment, seed) task (0-based; Slurm arrays)",
+    )
     args = parser.parse_args()
 
     configs = build_configs(args.config, args.smoke, args.no_wandb)
     seeds = resolve_seeds(args.config, args.seeds)
     if args.list:
-        print(f"seeds: {seeds}")
+        print(f"seeds: {seeds}   features version: fv{FEATURES_VERSION}")
         for name, cfg in configs.items():
             groups = "+".join(cfg.features.feature_groups)
             tags = ",".join(cfg.tags) or "-"
             rollout = "rollout" if cfg.rollout else "-"
-            print(f"{name:22s} [{tags:10s}] rollout={rollout:7s} groups={groups}")
+            baseline = cfg.baseline if cfg.baseline not in (None, name) else "-"
+            print(
+                f"{name:22s} [{tags:10s}] vs={baseline:10s} "
+                f"rollout={rollout:7s} groups={groups}"
+            )
         return
 
     selected = select(configs, args.only, args.tag)
     if not selected:
         raise SystemExit("No experiments selected.")
-    batch_id = make_run_id()
+    tasks = make_tasks(selected, seeds)
+    if args.count_tasks:
+        print(len(tasks))
+        return
+    if args.task_index is not None:
+        if not 0 <= args.task_index < len(tasks):
+            raise SystemExit(
+                f"--task-index {args.task_index} out of range (0..{len(tasks) - 1})"
+            )
+        tasks = [tasks[args.task_index]]
     logger.info(
-        "Batch %s: %d experiment(s) x seeds %s: %s",
-        batch_id,
-        len(selected),
-        seeds,
-        ", ".join(selected),
+        "%d task(s) at fv%d: %s",
+        len(tasks),
+        FEATURES_VERSION,
+        ", ".join(f"{name}/s{seed}" for name, seed in tasks),
     )
+    if args.smoke:
+        logger.info("Smoke mode: no run records are written.")
 
     df = pd.read_csv(REPO_ROOT / TRAIN_DATA_PATH)
     results: list[ExperimentResult] = []
-    for name, config in selected.items():
-        logger.info("=== %s ===", name)
-        results.extend(run_seeds(config, seeds, df=df, group=f"{name}-{batch_id}"))
+    for name, seed in tasks:
+        logger.info("=== %s seed=%d ===", name, seed)
+        result = run_experiment(replace(selected[name], seed=seed), df=df)
+        if not args.smoke:
+            path = write_run_record(result, args.runs_dir)
+            logger.info("Record: %s", path)
+        results.append(result)
 
     with pd.option_context("display.width", 200, "display.max_columns", 30):
         print("\n=== Runs ===")
         print(results_table(results).round(4).to_string())
-        summary = summarize_seeds(results)
-        print(f"\n=== Mean ± std over seeds {seeds} ===")
-        print(summary.round(4).to_string())
-    append_results_csv(results, args.results, batch_id)
-    append_summary_csv(summary, args.summary, batch_id)
+        if len(results) > 1:
+            print(f"\n=== Mean ± std over seeds {seeds} (this invocation) ===")
+            print(summarize_seeds(results).round(4).to_string())
+    if not args.smoke:
+        print("\nCompare against all records: uv run python scripts/summarize.py")
 
 
 if __name__ == "__main__":

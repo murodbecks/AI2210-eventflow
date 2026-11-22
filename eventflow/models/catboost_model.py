@@ -10,6 +10,7 @@ Rationale for the defaults:
 """
 
 import json
+import os
 import warnings
 from pathlib import Path
 
@@ -65,10 +66,40 @@ def _jsonable(value) -> bool:
     return True
 
 
+def resolve_thread_count(thread_count: int) -> int:
+    """Map ``-1`` to the CPUs this process may run on.
+
+    CatBoost's own ``-1`` counts every core of the machine, which on a shared
+    Slurm node is far more than the job's allocation and makes parallel array
+    tasks fight over cores. The CPU affinity mask respects the allocation.
+    """
+    if thread_count != -1:
+        return thread_count
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:  # not available on macOS / Windows
+        return -1
+
+
+def gpu_allocated() -> bool:
+    """Whether a visible GPU is ours to use.
+
+    Outside Slurm, anything visible is fair game. Inside a Slurm job, only
+    GPUs requested with ``--gres`` count: this cluster does not hide the
+    node's other GPUs, so a job without an allocation would otherwise borrow
+    one that belongs to someone else's job.
+    """
+    if "SLURM_JOB_ID" not in os.environ:
+        return True
+    return os.environ.get("SLURM_GPUS_ON_NODE", "0") not in ("", "0")
+
+
 def resolve_task_type(task_type: str) -> str:
-    """Map ``"auto"`` to GPU when CatBoost can see a CUDA device, else CPU."""
+    """Map ``"auto"`` to GPU when an allocated CUDA device is visible, else CPU."""
     if task_type != "auto":
         return task_type
+    if not gpu_allocated():
+        return "CPU"
     try:
         from catboost.utils import get_gpu_device_count
 
@@ -101,6 +132,7 @@ class CatBoostNextEvent(NextEventModel):
 
         params = dict(self.params)
         task_type = resolve_task_type(params.pop("task_type", "auto"))
+        params["thread_count"] = resolve_thread_count(params.get("thread_count", -1))
         eval_set = None
         if X_eval is not None and y_eval is not None and len(X_eval) > 0:
             eval_prepared, eval_cats = prepare_frame(X_eval)
@@ -152,7 +184,7 @@ class CatBoostNextEvent(NextEventModel):
         The sidecar keeps the global class list (which may include classes the
         booster never saw) so a reloaded model predicts the same columns.
         ``extra`` (JSON-serialisable) is stored under the sidecar's ``extra``
-        key, e.g. the calibration temperature and feature config.
+        key, e.g. the run id and feature config.
         """
         if self.model is None:
             raise RuntimeError("Model is not fitted.")

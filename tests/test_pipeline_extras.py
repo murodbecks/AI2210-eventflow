@@ -1,4 +1,4 @@
-"""Fast tests for test-like metrics, error analysis, calibration, model
+"""Fast tests for test-like metrics, error analysis, model
 persistence, seed aggregation and the final train/predict/evaluate pipeline."""
 
 from dataclasses import replace
@@ -7,7 +7,6 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from eventflow.calibration import apply_temperature, fit_temperature
 from eventflow.config import ExperimentConfig, FeatureConfig
 from eventflow.experiment import (
     ExperimentResult,
@@ -98,32 +97,6 @@ def test_confusion_counts_uses_argmax():
     assert list(table.columns) == CLASSES
 
 
-def test_apply_temperature_one_is_identity_and_rows_sum_to_one():
-    proba = uniformish_proba(20, seed=2)
-    assert np.allclose(apply_temperature(proba, 1.0), proba)
-    soft = apply_temperature(proba, 3.0)
-    assert np.allclose(soft.sum(axis=1), 1.0)
-    # Softening moves every row towards uniform.
-    assert (soft.max(axis=1) <= proba.max(axis=1) + 1e-12).all()
-
-
-def test_fit_temperature_recovers_overconfidence():
-    rng = np.random.default_rng(3)
-    logits = rng.normal(size=(4000, len(CLASSES)))
-    true_p = np.exp(logits) / np.exp(logits).sum(axis=1, keepdims=True)
-    labels = pd.Series([CLASSES[rng.choice(len(CLASSES), p=row)] for row in true_p])
-    sharp = np.exp(2.0 * logits)
-    overconfident = pd.DataFrame(
-        sharp / sharp.sum(axis=1, keepdims=True), columns=CLASSES
-    )
-    temperature = fit_temperature(overconfident, labels, CLASSES)
-    assert temperature == pytest.approx(2.0, rel=0.15)
-    calibrated = apply_temperature(overconfident, temperature)
-    assert multiclass_log_loss(labels, calibrated, CLASSES) < multiclass_log_loss(
-        labels, overconfident, CLASSES
-    )
-
-
 def test_catboost_early_stopping_and_save_load_roundtrip(synth_factory, tmp_path):
     df = many_sequences(synth_factory)
     config = replace(SMALL_FEATURES, event_classes=tuple(CLASSES))
@@ -138,7 +111,7 @@ def test_catboost_early_stopping_and_save_load_roundtrip(synth_factory, tmp_path
     assert model.best_iteration_ is not None
     assert 0 <= model.best_iteration_ < 200
 
-    path = model.save(tmp_path / "m.cbm", extra={"temperature": 1.3})
+    path = model.save(tmp_path / "m.cbm", extra={"note": "roundtrip"})
     loaded = CatBoostNextEvent.load(path)
     assert loaded.classes_ == model.classes_
     assert loaded.best_iteration_ == model.best_iteration_
@@ -172,13 +145,12 @@ def test_summarize_seeds_mean_std_and_order():
     assert summary.loc["E2", "log_loss_test_like_mean"] == pytest.approx(1.0)
 
 
-def test_run_experiment_reports_baselines_calibration_and_errors(synth_factory):
+def test_run_experiment_reports_baselines_and_errors(synth_factory):
     df = many_sequences(synth_factory)
     result = run_experiment(tiny_config(), df=df)
     metrics = result.metrics
-    for key in ("log_loss", "log_loss_calibrated", "temperature", "best_iteration"):
+    for key in ("log_loss", "best_iteration"):
         assert key in metrics
-    assert result.temperature > 0
     assert {"constant_marginal", "previous_event"} <= set(result.baselines)
     assert set(result.error_analysis) == {
         "per_class_cost",
@@ -187,6 +159,8 @@ def test_run_experiment_reports_baselines_calibration_and_errors(synth_factory):
     }
     assert result.error_analysis["confusion"].to_numpy().sum() == metrics["n"]
     assert len(result.run_id) > 0
+    assert result.context["features_version"] >= 1
+    assert "git_commit" in result.context
 
 
 def test_run_seeds_changes_split_and_shares_group(synth_factory):
@@ -214,9 +188,7 @@ def test_final_train_predict_evaluate(synth_factory):
     assert final.n_trees >= 1
     assert final.model.model.tree_count_ == final.n_trees
 
-    proba = predict_sequences(
-        final.model, final.feature_config, test_df, final.temperature
-    )
+    proba = predict_sequences(final.model, final.feature_config, test_df)
     assert sorted(proba.index) == sorted(labels["sequence_id"])
     assert np.allclose(proba.sum(axis=1), 1.0)
 

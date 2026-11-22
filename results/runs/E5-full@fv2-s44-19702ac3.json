@@ -1,0 +1,101 @@
+{
+  "run_id": "19702ac3",
+  "run_name": "E5-full@fv2-s44",
+  "group": "E5-full@fv2",
+  "experiment": "E5-full",
+  "seed": 44,
+  "baseline": "E6-rows-since",
+  "config_fp": "4824c1e58b",
+  "features_version": 2,
+  "timestamp": "2026-11-22T10:39:18+04:00",
+  "author": "faizr206",
+  "git_commit": "620410c",
+  "git_branch": "faiz/catboost-baseline",
+  "git_dirty": false,
+  "host": "ws-l3-002",
+  "slurm_job_id": "314152",
+  "slurm_array_task_id": "2",
+  "metrics": {
+    "log_loss": 1.5481788832980503,
+    "n": 92906,
+    "log_loss_final": 1.465987049675154,
+    "n_final": 500,
+    "log_loss_test_like": 1.4861299775598433,
+    "n_test_like": 48406,
+    "best_iteration": 2988,
+    "seed": 44
+  },
+  "per_class_cost": {
+    "CONTROL_ALERT": 4.258495010993058,
+    "ROUTINE_CHECK": 4.045709094963368,
+    "PRESSURE_WARNING": 3.8532092018845723,
+    "LOAD_DECREASE": 3.3136560385541367,
+    "LOAD_INCREASE": 2.889281464311318,
+    "SENSOR_RESET": 2.708191081207553,
+    "EMERGENCY_STOP": 2.5888587589985685,
+    "COMPONENT_REPLACED": 2.458384723454382,
+    "COOLING_ACTIVATED": 2.2300775501493235,
+    "MAINTENANCE_CHECK": 1.6279150584000384,
+    "VIBRATION_WARNING": 1.6277095624188085,
+    "TEMP_WARNING": 1.4711666759316966,
+    "COOLING_FAULT": 1.0674656357217165,
+    "RECOVERY": 0.4645936270868243
+  },
+  "baselines": {
+    "constant_marginal": 2.245362133067002,
+    "previous_event": 1.8393616977796547,
+    "constant_marginal_test_like": 2.169446133410947,
+    "previous_event_test_like": 1.7825237606751423
+  },
+  "rollout": null,
+  "config": {
+    "name": "E5-full",
+    "features": {
+      "feature_groups": [
+        "last_events",
+        "streaks",
+        "window_shares",
+        "time_since_last",
+        "gaps",
+        "expanding",
+        "event_context",
+        "system",
+        "sensors"
+      ],
+      "last_k": 5,
+      "window_sizes": [
+        10,
+        20,
+        50
+      ],
+      "event_classes": null,
+      "use_cache": true,
+      "cache_dir": "data/cache"
+    },
+    "min_position": 50,
+    "stride": 1,
+    "n_val_sequences": 500,
+    "sequence_subsample": null,
+    "eval_fraction": 0.05,
+    "sensor_dropout": 0.0,
+    "sensor_dropout_length": 10,
+    "model_name": "catboost",
+    "model": {
+      "iterations": 3000,
+      "early_stopping_rounds": 100,
+      "learning_rate": 0.05,
+      "depth": 6,
+      "l2_leaf_reg": 3.0
+    },
+    "rollout": null,
+    "save_model": false,
+    "model_dir": "models",
+    "use_wandb": true,
+    "group": null,
+    "baseline": "E6-rows-since",
+    "tags": [
+      "ladder"
+    ],
+    "seed": 44
+  }
+}

@@ -1,0 +1,3 @@
+metric,experiment,features_version,n_seeds,mean,std,baseline,n_paired,delta_mean,delta_std,dirty_runs,stale_runs,commits
+log_loss_test_like,E6-rows-since,2,3,1.4593845396805218,0.0067706362481522505,E6-rows-since,0,,,0,0,620410c
+log_loss_test_like,E5-full,2,3,1.4766962308914628,0.00817934294317194,E6-rows-since,3,0.01731169121094056,0.001590032697216585,0,0,620410c

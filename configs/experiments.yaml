@@ -4,23 +4,32 @@
 #   defaults  – shared settings, deep-merged into every experiment
 #   experiments – per-experiment overrides (name -> nested keys of ExperimentConfig)
 #
-# Feature groups: last_events, streaks, window_shares, time_since_last, gaps,
-# expanding, event_context, system, sensors
+# Feature groups: last_events, streaks, window_shares, time_since_last,
+# rows_since_last, gaps, expanding, event_context, system, sensors
 #
 # Run:
 #   uv run python scripts/run_experiments.py --list
 #   uv run python scripts/run_experiments.py --only E1,E2
 #   uv run python scripts/run_experiments.py --smoke --only E1,R1 --no-wandb
+#   scripts/slurm/submit_experiments.sh --only E5-full,E6-rows-since   # Slurm array
+#   uv run python scripts/summarize.py                                  # compare
 #
 # Every experiment runs once per seed below (split, early-stopping subset and
-# model seed all change); compare experiments on the mean ± std summary.
-# Model selection metric: log_loss_test_like (rows with >= 90 observed events).
+# model seed all change). Each run lands in wandb group
+# "<name>@fv<FEATURES_VERSION>" and writes results/runs/<run>.json.
+# Model selection metric: log_loss_test_like (rows with >= 90 observed events),
+# compared as the paired per-seed delta against each experiment's `baseline`.
+#
+# Changed feature code (FEATURES_VERSION bump)? Do not invent a new experiment
+# name for it: rerun the same experiment; it gets a new "@fv" group.
 
 seeds: [42, 43, 44]
 
 defaults:
   features:
-    feature_groups: [last_events, streaks, window_shares, time_since_last, gaps, expanding, event_context, system, sensors]
+    # Current best CatBoost feature set (= E6-rows-since). Everything that
+    # inherits these defaults is measured on top of the best features.
+    feature_groups: [last_events, streaks, window_shares, time_since_last, rows_since_last, gaps, expanding, event_context, system, sensors]
     last_k: 5
     window_sizes: [10, 20, 50]
   min_position: 50
@@ -33,8 +42,8 @@ defaults:
     learning_rate: 0.05
     depth: 6
     l2_leaf_reg: 3.0
-  calibrate: true               # temperature fitted on the early-stopping set
   use_wandb: true
+  baseline: E6-rows-since       # paired-delta reference in scripts/summarize.py
   tags: [ladder]
 
 experiments:
@@ -59,7 +68,19 @@ experiments:
       feature_groups: [last_events, system, window_shares, streaks, time_since_last, gaps, sensors, event_context]
     tags: [ladder]
 
+  # Pinned explicitly: E5-full must keep meaning "everything before
+  # rows_since_last", whatever `defaults` become.
   E5-full:
+    features:
+      feature_groups: [last_events, streaks, window_shares, time_since_last, gaps, expanding, event_context, system, sensors]
+    tags: [ladder]
+
+  # E5-full + rows_since_last (event-count recency, 14 columns). Current
+  # baseline; its feature set is also the `defaults`. Pinned explicitly so it
+  # keeps this meaning if `defaults` move on. (Was "X2-rows-since".)
+  E6-rows-since:
+    features:
+      feature_groups: [last_events, streaks, window_shares, time_since_last, rows_since_last, gaps, expanding, event_context, system, sensors]
     tags: [ladder]
 
   # ---- framing ablations on the full feature set ----
@@ -74,7 +95,8 @@ experiments:
   # ---- recursive rollout: reduced conditioning vs sensor dropout ----
   R1-rollout-reduced:
     features:
-      feature_groups: [last_events, streaks, window_shares, time_since_last, gaps, expanding, event_context, system]
+      # defaults minus sensors, so R1 vs R2 differs only in sensor handling
+      feature_groups: [last_events, streaks, window_shares, time_since_last, rows_since_last, gaps, expanding, event_context, system]
     rollout:
       horizon: 20
       n_samples: 3
@@ -91,17 +113,6 @@ experiments:
       temperature: 1.0
       max_prefixes: 100
     tags: [rollout]
-
-  # ---- feature additions (after the window_shares fix) ----
-  # X1: identical to E5-full; re-run after fixing window_shares to measure the fix.
-  X1-window-fixed:
-    tags: [features]
-
-  # X2: X1 + rows_since_last (event-count recency, 14 columns).
-  X2-rows-since:
-    features:
-      feature_groups: [last_events, streaks, window_shares, time_since_last, rows_since_last, gaps, expanding, event_context, system, sensors]
-    tags: [features]
 
   # ---- hyperparameter candidates on the full feature set ----
   H1-depth8:

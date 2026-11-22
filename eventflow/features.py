@@ -124,7 +124,10 @@ def _build_window_shares(sdf: pd.DataFrame, config: FeatureConfig) -> pd.DataFra
 
     out = {}
     for window in config.window_sizes:
-        in_window = cumulative - groups.shift(window).fillna(0.0)
+        # Shift the running COUNT (not the 0/1 flag) back by `window` rows.
+        in_window = cumulative - cumulative.groupby(
+            sdf["sequence_id"], sort=False
+        ).shift(window).fillna(0.0)
         seen = np.minimum(seq_position, window).astype(float)
         for cls in classes:
             out[f"share_{cls}_w{window}"] = in_window[cls] / seen
@@ -146,6 +149,24 @@ def _build_time_since_last(sdf: pd.DataFrame, config: FeatureConfig) -> pd.DataF
         last_seen = occurred.groupby(sdf["sequence_id"], sort=False).ffill()
         previous_seen = last_seen.groupby(sdf["sequence_id"], sort=False).shift(1)
         out[f"time_since_{cls}"] = timestamp - previous_seen
+    return pd.DataFrame(out, index=sdf.index)
+
+
+def _build_rows_since_last(sdf: pd.DataFrame, config: FeatureConfig) -> pd.DataFrame:
+    """Number of *rows* since each event class last occurred (0 = this row).
+
+    Complements ``time_since_last`` (which is in time units): counting events
+    instead of time exposes event-count periodicity (e.g. scheduled
+    MAINTENANCE_CHECK about every 25-35 events) and phase length. NaN when the
+    class has not occurred yet in the sequence. Causal: only rows <= t.
+    """
+    classes = _resolve_classes(sdf, config)
+    row_no = sdf.groupby("sequence_id", sort=False).cumcount()
+    out = {}
+    for cls in classes:
+        last_row = row_no.where(sdf["event_type"].eq(cls))
+        last_row = last_row.groupby(sdf["sequence_id"], sort=False).ffill()
+        out[f"rows_since_{cls}"] = row_no - last_row
     return pd.DataFrame(out, index=sdf.index)
 
 
@@ -259,6 +280,9 @@ FEATURE_GROUPS: dict[str, FeatureGroup] = {
         ),
         FeatureGroup(
             "time_since_last", requires_sensors=False, builder=_build_time_since_last
+        ),
+        FeatureGroup(
+            "rows_since_last", requires_sensors=False, builder=_build_rows_since_last
         ),
         FeatureGroup("gaps", requires_sensors=False, builder=_build_gaps),
         FeatureGroup("expanding", requires_sensors=False, builder=_build_expanding),

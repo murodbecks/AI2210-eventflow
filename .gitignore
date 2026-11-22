@@ -45,3 +45,6 @@ venv.bak/
 # trained models and test-set predictions (regenerate with scripts/train_final.py)
 models/
 results/predictions/
+
+# Slurm job logs
+logs/

@@ -10,6 +10,7 @@ Rationale for the defaults:
 """
 
 import json
+import os
 import warnings
 from pathlib import Path
 
@@ -65,6 +66,21 @@ def _jsonable(value) -> bool:
     return True
 
 
+def resolve_thread_count(thread_count: int) -> int:
+    """Map ``-1`` to the CPUs this process may run on.
+
+    CatBoost's own ``-1`` counts every core of the machine, which on a shared
+    Slurm node is far more than the job's allocation and makes parallel array
+    tasks fight over cores. The CPU affinity mask respects the allocation.
+    """
+    if thread_count != -1:
+        return thread_count
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:  # not available on macOS / Windows
+        return -1
+
+
 def resolve_task_type(task_type: str) -> str:
     """Map ``"auto"`` to GPU when CatBoost can see a CUDA device, else CPU."""
     if task_type != "auto":
@@ -101,6 +117,7 @@ class CatBoostNextEvent(NextEventModel):
 
         params = dict(self.params)
         task_type = resolve_task_type(params.pop("task_type", "auto"))
+        params["thread_count"] = resolve_thread_count(params.get("thread_count", -1))
         eval_set = None
         if X_eval is not None and y_eval is not None and len(X_eval) > 0:
             eval_prepared, eval_cats = prepare_frame(X_eval)

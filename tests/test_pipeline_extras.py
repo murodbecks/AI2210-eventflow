@@ -159,6 +159,8 @@ def test_run_experiment_reports_baselines_and_errors(synth_factory):
     }
     assert result.error_analysis["confusion"].to_numpy().sum() == metrics["n"]
     assert len(result.run_id) > 0
+    assert result.context["features_version"] >= 1
+    assert "git_commit" in result.context
 
 
 def test_run_seeds_changes_split_and_shares_group(synth_factory):

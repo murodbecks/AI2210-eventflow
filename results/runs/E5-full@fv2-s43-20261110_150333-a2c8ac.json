@@ -1,0 +1,86 @@
+{
+  "run_id": "20261110_150333-a2c8ac",
+  "run_name": "E5-full@fv2-s43",
+  "group": "E5-full@fv2",
+  "experiment": "E5-full",
+  "seed": 43,
+  "baseline": "E5-full",
+  "features_version": 2,
+  "timestamp": "2026-11-10T15:06:36+04:00",
+  "author": "ibrahim",
+  "git_commit": "29db026",
+  "git_branch": "ibrahim",
+  "git_dirty": null,
+  "host": null,
+  "slurm_job_id": null,
+  "slurm_array_task_id": null,
+  "imported_from": "results/legacy/x1_x2_runs.csv",
+  "imported_name": "X1-window-fixed",
+  "metrics": {
+    "log_loss_test_like": 1.4723321303487555,
+    "log_loss_final": 1.4665574092502638,
+    "log_loss": 1.5504726028828093,
+    "best_iteration": 2999,
+    "n": 92126,
+    "n_final": 500,
+    "n_test_like": 47626
+  },
+  "per_class_cost": {},
+  "baselines": {
+    "constant_marginal": 2.242688488159444,
+    "constant_marginal_test_like": 2.1541131492085137,
+    "previous_event": 1.841668219674668,
+    "previous_event_test_like": 1.7672854184442914
+  },
+  "rollout": null,
+  "config": {
+    "name": "E5-full",
+    "features": {
+      "feature_groups": [
+        "last_events",
+        "streaks",
+        "window_shares",
+        "time_since_last",
+        "gaps",
+        "expanding",
+        "event_context",
+        "system",
+        "sensors"
+      ],
+      "last_k": 5,
+      "window_sizes": [
+        10,
+        20,
+        50
+      ],
+      "event_classes": null,
+      "use_cache": true,
+      "cache_dir": "data/cache"
+    },
+    "min_position": 50,
+    "stride": 1,
+    "n_val_sequences": 500,
+    "sequence_subsample": null,
+    "eval_fraction": 0.05,
+    "sensor_dropout": 0.0,
+    "sensor_dropout_length": 10,
+    "model_name": "catboost",
+    "model": {
+      "iterations": 3000,
+      "early_stopping_rounds": 100,
+      "learning_rate": 0.05,
+      "depth": 6,
+      "l2_leaf_reg": 3.0
+    },
+    "rollout": null,
+    "save_model": false,
+    "model_dir": "models",
+    "use_wandb": true,
+    "group": null,
+    "baseline": "E5-full",
+    "tags": [
+      "ladder"
+    ],
+    "seed": 43
+  }
+}

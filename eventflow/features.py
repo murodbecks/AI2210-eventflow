@@ -47,6 +47,15 @@ import pandas as pd
 
 from eventflow.config import FeatureConfig
 
+# Bump whenever a change to this file alters the *values* of existing
+# features (bug fixes, changed definitions). Adding a new group does not need
+# a bump. The version is part of the feature cache key (so stale pickles are
+# never reused) and of every run's wandb group / result record (so numbers
+# from different feature code are never compared by accident).
+#   1: original pipeline
+#   2: window_shares fixed (shift the running count, not the 0/1 flag)
+FEATURES_VERSION = 2
+
 SENSOR_COLUMNS: tuple[str, ...] = (
     "load_reading",
     "temperature_reading",
@@ -390,22 +399,32 @@ def build_features_cached(
 ) -> pd.DataFrame:
     """Disk-cached :func:`build_features` (pickle under ``cache_dir``).
 
-    The cache key covers every config field that changes feature values plus a
-    fingerprint of the data. Pass ``cache_token`` to force-bust (e.g. after
-    sensor-dropout masking, which changes values without changing the
-    fingerprint). Delete ``cache_dir`` after editing this file: the key does
-    not include the code.
+    The cache key covers every config field that changes feature values,
+    :data:`FEATURES_VERSION` and a fingerprint of the data. Pass
+    ``cache_token`` to force-bust (e.g. after sensor-dropout masking, which
+    changes values without changing the fingerprint). The key does not hash
+    the code itself: bump ``FEATURES_VERSION`` when you change feature values.
+
+    Writes are atomic (temp file + rename), so parallel Slurm array tasks that
+    build the same features never read a half-written pickle.
     """
     if not config.use_cache:
         return build_features(df, config)
 
-    key_source = str(config.cache_key_fields()) + _data_fingerprint(df) + cache_token
+    key_source = (
+        f"v{FEATURES_VERSION}"
+        + str(config.cache_key_fields())
+        + _data_fingerprint(df)
+        + cache_token
+    )
     key = hashlib.sha1(key_source.encode()).hexdigest()[:20]
-    path = os.path.join(config.cache_dir, f"features_{key}.pkl")
+    path = os.path.join(config.cache_dir, f"features_v{FEATURES_VERSION}_{key}.pkl")
     if os.path.exists(path):
         return pd.read_pickle(path)
 
     features = build_features(df, config)
     os.makedirs(config.cache_dir, exist_ok=True)
-    features.to_pickle(path)
+    tmp_path = f"{path}.{os.getpid()}.tmp"
+    features.to_pickle(tmp_path)
+    os.replace(tmp_path, path)
     return features

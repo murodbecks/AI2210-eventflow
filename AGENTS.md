@@ -38,4 +38,6 @@ uv.lock           # locked dependencies — commit changes to it
 - **Notebooks**: put every notebook in `notebooks/`. Keep them runnable top-to-bottom; heavy logic belongs in the `eventflow` package, imported by the notebook.
 - **Branching**: for experimental work (or anything involving substantial changes), switch to the team member's personal branch — `faiz`, `ibrahim`, or `abror` (pick the one matching who you're working with) — and commit/push there. Do **not** commit experimental work directly to `main` unless the user explicitly says so. Small fixes (typos, config, docs) may go straight to `main`.
 - **Data**: CSVs in `data/` are git-ignored; never commit them or the test labels.
+- **Experiments**: run them through Slurm (`scripts/slurm/submit_experiments.sh`), never on the login node. Compare results with `scripts/summarize.py` (run records in `results/runs/`), not ad-hoc CSVs.
+- **Feature version**: bump `FEATURES_VERSION` in `eventflow/features.py` whenever a change alters existing feature values (bug fix, changed definition). Rerun affected experiments under their existing names; don't create renamed copies.
 - Keep changes consistent with existing code style.

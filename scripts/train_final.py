@@ -15,7 +15,6 @@ Usage:
 """
 
 import argparse
-import datetime
 import json
 import logging
 import sys
@@ -28,12 +27,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from run_experiments import DEFAULT_CONFIG, build_configs
 
-from eventflow.experiment import WANDB_PROJECT, make_run_id
 from eventflow.final import (
     evaluate_predictions,
     predict_sequences,
     previous_event_reference,
     train_final_model,
+)
+from eventflow.tracking import (
+    WANDB_ENTITY,
+    WANDB_PROJECT,
+    group_name,
+    make_run_id,
+    run_context,
 )
 from eventflow.utils import SEED, TEST_DATA_PATH, TEST_LABELS_PATH, TRAIN_DATA_PATH
 
@@ -75,7 +80,10 @@ def main() -> None:
         raise SystemExit(f"Unknown experiment {args.experiment!r}; see --list.")
     config = replace(configs[args.experiment], seed=args.seed)
     run_id = make_run_id()
-    stem = f"{config.name}-final-{run_id}"
+    context = run_context()
+    group = group_name(config.name, context["features_version"])
+    run_name = f"{group}-final-s{config.seed}"
+    stem = f"{run_name}-{run_id}"
     logger.info("Final model %s (seed %d)", stem, config.seed)
 
     train_df = pd.read_csv(REPO_ROOT / TRAIN_DATA_PATH)
@@ -83,7 +91,8 @@ def main() -> None:
     logger.info("Refit on all sequences: %d trees", final.n_trees)
 
     model_path = final.model.save(
-        args.model_dir / f"{stem}.cbm", extra=final.metadata() | {"run_id": run_id}
+        args.model_dir / f"{stem}.cbm",
+        extra=final.metadata() | context | {"run_id": run_id},
     )
     logger.info("Saved model to %s", model_path)
 
@@ -101,10 +110,14 @@ def main() -> None:
     report = evaluate_predictions(proba, labels, final.classes)
     prev_event = previous_event_reference(train_df, test_df, labels)
     row = {
-        "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+        "timestamp": context["timestamp"],
         "run_id": run_id,
         "name": config.name,
         "seed": config.seed,
+        "features_version": context["features_version"],
+        "git_commit": context["git_commit"],
+        "git_dirty": context["git_dirty"],
+        "author": context["author"],
         "test_log_loss": report["log_loss"],
         "previous_event_baseline": prev_event,
         "n_trees": final.n_trees,
@@ -130,14 +143,23 @@ def main() -> None:
             import wandb
 
             run = wandb.init(
+                entity=WANDB_ENTITY,
                 project=WANDB_PROJECT,
                 id=run_id,
-                name=stem,
+                name=run_name,
+                group=group,
                 job_type="final",
-                config=config.to_dict() | final.metadata() | {"run_id": run_id},
-                tags=["final"],
+                config=config.to_dict()
+                | final.metadata()
+                | context
+                | {"run_id": run_id},
+                tags=["final", f"fv{context['features_version']}", context["author"]],
             )
-            metrics = {k: v for k, v in row.items() if isinstance(v, (int, float))}
+            metrics = {
+                k: v
+                for k, v in row.items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            }
             metrics |= {
                 f"per_class_cost/{k}": v for k, v in report["per_class_cost"].items()
             }

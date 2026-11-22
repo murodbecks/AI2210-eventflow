@@ -25,7 +25,6 @@ difference between experiments is bigger than seed noise.
 
 import hashlib
 import logging
-import secrets
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -37,7 +36,16 @@ from eventflow.features import SENSOR_COLUMNS, build_features_cached
 from eventflow.forecasting import EventSynthesizer, rollout_evaluation
 from eventflow.framing import make_transitions
 from eventflow.models.catboost_model import CatBoostNextEvent
-from eventflow.utils import TRAIN_DATA_PATH, set_seed, timestamp
+from eventflow.tracking import (
+    WANDB_ENTITY,
+    WANDB_PROJECT,
+    config_fingerprint,
+    group_name,
+    make_run_id,
+    run_context,
+    run_name,
+)
+from eventflow.utils import TRAIN_DATA_PATH, set_seed
 from eventflow.validation import (
     TEST_MIN_POSITION,
     confusion_counts,
@@ -49,8 +57,6 @@ from eventflow.validation import (
 )
 
 logger = logging.getLogger(__name__)
-
-WANDB_PROJECT = "eventflow"
 
 # Metrics aggregated across seeds by summarize_seeds (missing ones are skipped).
 SUMMARY_METRICS: tuple[str, ...] = (
@@ -77,6 +83,7 @@ class ExperimentResult:
     metrics: dict
     classes: list[str]
     run_id: str = ""
+    context: dict = field(default_factory=dict)
     model: object | None = None
     model_path: str | None = None
     feature_importance: pd.Series | None = None
@@ -93,15 +100,6 @@ def make_model(config: ExperimentConfig):
     if config.model_name == "catboost":
         return CatBoostNextEvent(random_seed=config.seed, **config.model)
     raise ValueError(f"Unknown model_name: {config.model_name}")
-
-
-def make_run_id() -> str:
-    """Unique per-run id: GST timestamp plus a short random suffix.
-
-    The suffix keeps ids unique when several runs start within one second.
-    Only letters, digits, ``_`` and ``-``, so it is a valid wandb run id.
-    """
-    return f"{timestamp()}-{secrets.token_hex(3)}"
 
 
 def apply_sensor_dropout(
@@ -249,20 +247,26 @@ def _baselines(
     return baselines
 
 
-def _wandb_init(config: ExperimentConfig, run_id: str, job_type: str = "experiment"):
+def _wandb_init(
+    config: ExperimentConfig, run_id: str, context: dict, job_type: str = "experiment"
+):
     if not config.use_wandb:
         return None
     try:
         import wandb
 
+        version = context["features_version"]
         return wandb.init(
+            entity=WANDB_ENTITY,
             project=WANDB_PROJECT,
             id=run_id,
-            name=f"{config.name}-{run_id}",
-            group=config.group,
+            name=run_name(config.name, config.seed, version),
+            group=config.group or group_name(config.name, version),
             job_type=job_type,
-            config=config.to_dict() | {"run_id": run_id},
-            tags=list(config.tags) or None,
+            config=config.to_dict()
+            | context
+            | {"run_id": run_id, "config_fp": config_fingerprint(config.to_dict())},
+            tags=[*config.tags, f"fv{version}", context["author"]],
             reinit=True,
         )
     except Exception as exc:  # wandb may fail for many reasons; never block training  # noqa: BLE001
@@ -312,6 +316,7 @@ def run_experiment(
 ) -> ExperimentResult:
     """Run one experiment end-to-end and return its result object."""
     run_id = make_run_id()
+    context = run_context()
     set_seed(config.seed)
     if df is None:
         df = pd.read_csv(_resolve_path(TRAIN_DATA_PATH))
@@ -369,6 +374,7 @@ def run_experiment(
         metrics=report,
         classes=classes,
         run_id=run_id,
+        context=context,
         model=model,
         val_predictions=val_proba,
         val_y=y_val,
@@ -381,12 +387,15 @@ def run_experiment(
         result.feature_importance = model.feature_importance()
 
     if config.save_model and hasattr(model, "save"):
-        path = _resolve_path(config.model_dir) / f"{config.name}-{run_id}.cbm"
+        stem = run_name(config.name, config.seed, context["features_version"])
+        path = _resolve_path(config.model_dir) / f"{stem}-{run_id}.cbm"
         model.save(
             path,
             extra={
                 "run_id": run_id,
                 "experiment": config.name,
+                "features_version": context["features_version"],
+                "git_commit": context["git_commit"],
                 "feature_config": feature_config.cache_key_fields(),
             },
         )
@@ -411,7 +420,7 @@ def run_experiment(
             **rollout_params,
         )
 
-    run = _wandb_init(config, run_id)
+    run = _wandb_init(config, run_id, context)
     if run is not None:
         _log_to_wandb(run, result)
         run.finish()
@@ -443,10 +452,14 @@ def run_seeds(
     df: pd.DataFrame | None = None,
     group: str | None = None,
 ) -> list[ExperimentResult]:
-    """Run ``config`` once per seed; all runs share one wandb group."""
+    """Run ``config`` once per seed.
+
+    Seeds share the default wandb group ``<name>@fv<version>`` (pass ``group``
+    to override), so they aggregate with earlier runs of the same experiment.
+    """
     if df is None:
         df = pd.read_csv(_resolve_path(TRAIN_DATA_PATH))
-    group = group or f"{config.name}-{make_run_id()}"
+    group = group or config.group
     return [
         run_experiment(replace(config, seed=seed, group=group), df=df) for seed in seeds
     ]

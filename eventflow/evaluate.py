@@ -6,7 +6,7 @@ final test set; notebooks can use them directly on any probability frame.
 
 All probability frames share one convention: a DataFrame whose columns are
 the class names — one row per scored transition, or one row per predicted
-sequence (:func:`predict_next_proba`). ``log_loss_report`` returns three
+sequence (:func:`predict_next_proba`). ``validation_report`` returns several
 validation views: ``log_loss`` (the main one: rows with test-length
 histories), ``log_loss_last`` (each sequence's final transition), and
 ``log_loss_all`` (every row).
@@ -18,6 +18,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from sklearn.metrics import f1_score
 from sklearn.utils import check_random_state
 
 from eventflow.modeling import NextEventModel
@@ -78,7 +79,7 @@ def per_class_costs(
     )
 
 
-def log_loss_report(
+def validation_report(
     y_true: pd.Series,
     proba: pd.DataFrame,
     classes: list[str],
@@ -86,7 +87,7 @@ def log_loss_report(
     positions: pd.Series | np.ndarray | None = None,
     test_min_position: int = TEST_MIN_POSITION,
 ) -> dict:
-    """Validation Log Loss in three views plus per-class costs.
+    """Validation metrics: Log Loss views, accuracy, macro F1, per-class costs.
 
     Rows with a NaN target (each sequence's last row — no next event) are
     dropped. Views:
@@ -99,12 +100,13 @@ def log_loss_report(
     - ``log_loss_all``: every row, including short early histories (a
       different, harder event mix; reported for completeness).
 
-    The last two require ``sequence_ids`` and ``positions`` (the
-    ``event_index`` of each row).
+    ``accuracy`` and ``f1_macro`` (top-1 argmax metrics) are computed on the
+    main view rows — the same rows as ``log_loss``. ``per_class_cost`` uses
+    all scored rows (more rows -> more stable per-class estimates).
     """
     scored = y_true.notna().to_numpy()
     y = y_true[scored].reset_index(drop=True)
-    p = proba[scored].reset_index(drop=True)
+    p = proba[scored].reset_index(drop=True).reindex(columns=classes)
     report: dict = {}
     if sequence_ids is not None and positions is not None:
         seq = pd.Series(np.asarray(sequence_ids))[scored].reset_index(drop=True)
@@ -119,6 +121,15 @@ def log_loss_report(
     )
     report["log_loss"] = multiclass_log_loss(y[main], p[main], classes)
     report["n"] = int(main.sum())
+
+    predicted = np.asarray(classes)[p.to_numpy().argmax(axis=1)]
+    report["accuracy"] = float(np.mean(predicted[main] == y[main].to_numpy()))
+    report["f1_macro"] = float(
+        f1_score(
+            y[main], predicted[main], labels=classes, average="macro", zero_division=0
+        )
+    )
+
     if positions is not None:
         report["log_loss_all"] = multiclass_log_loss(y, p, classes)
         report["n_all"] = len(y)
@@ -130,17 +141,20 @@ def log_loss_report(
 def predict_next_proba(model: NextEventModel, histories: pd.DataFrame) -> pd.DataFrame:
     """One probability row per sequence: ``P(next | full observed prefix)``.
 
-    The test-set / submission format: the model scores the last observed
-    event of every sequence, and the result is indexed by ``sequence_id``
-    with one column per class.
+    The test-set / submission format. Probabilities are computed over the
+    **full histories** — models build their context (lags, running state)
+    from the whole frame inside ``predict_proba`` — and are then restricted
+    to each sequence's last observed row. Slicing rows first would strip the
+    history and silently destroy every context feature.
     """
-    last = histories["event_index"] == histories.groupby("sequence_id")[
-        "event_index"
-    ].transform("max")
-    sub = histories[last.to_numpy()]
-    proba = model.predict_proba(sub)
-    proba.index = sub["sequence_id"].to_numpy()
-    return proba
+    proba = model.predict_proba(histories)
+    last = (
+        histories["event_index"]
+        == histories.groupby("sequence_id")["event_index"].transform("max")
+    ).to_numpy()
+    result = proba[last]
+    result.index = histories["sequence_id"][last].to_numpy()
+    return result
 
 
 def score_test(

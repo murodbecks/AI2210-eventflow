@@ -102,6 +102,24 @@ class TestCatBoostNextEvent:
         after_a = proba[df["event_type"] == "A"]
         assert after_a["B"].mean() > 0.5
 
+    def test_default_uses_all_columns_and_context_only_does_not(self, event_df):
+        full = CatBoostNextEvent(min_position=0)._build_features(event_df)
+        assert "temperature_reading" in full.columns
+        assert "event_index" in full.columns
+        assert "sequence_id" not in full.columns
+
+        core = CatBoostNextEvent(min_position=0, context_only=True)._build_features(
+            event_df
+        )
+        assert "temperature_reading" not in core.columns
+        assert "subsystem" in core.columns
+        assert "event_lag_0" in core.columns
+
+        fitted = CatBoostNextEvent(
+            min_position=0, context_only=True, **FAST_PARAMS
+        ).fit(event_df)
+        assert np.allclose(fitted.predict_proba(event_df).sum(axis=1), 1.0)
+
     def test_causality_future_and_other_sequences(self, event_df):
         """Row t's prediction must not change when the future or neighbours do."""
         model = CatBoostNextEvent(min_position=0, **FAST_PARAMS).fit(event_df)

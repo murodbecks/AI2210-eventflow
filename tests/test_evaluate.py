@@ -5,11 +5,11 @@ import pandas as pd
 import pytest
 
 from eventflow.evaluate import (
-    log_loss_report,
     multiclass_log_loss,
     predict_next_proba,
     score_test,
     split_sequences,
+    validation_report,
 )
 from eventflow.modeling import MarginalModel
 
@@ -39,11 +39,11 @@ class TestSplitsAndMetrics:
         confident_wrong = pd.DataFrame([[0.99, 0.01], [0.99, 0.01]], columns=["A", "B"])
         assert multiclass_log_loss(y, confident_wrong, ["A", "B"]) > np.log(2)
 
-    def test_log_loss_report_views(self):
+    def test_validation_report_views(self):
         df = _chain_df(n_sequences=2)
         y = df.groupby("sequence_id")["event_type"].shift(-1)
         proba = MarginalModel().fit(df).predict_proba(df)
-        report = log_loss_report(
+        report = validation_report(
             y,
             proba,
             ["A", "B", "C"],
@@ -64,6 +64,19 @@ class TestSplitsAndMetrics:
         freq = y.dropna().value_counts(normalize=True).reindex(proba.columns)
         expected = -(freq.to_numpy() * np.log(p)).sum()
         assert report["log_loss_all"] == pytest.approx(expected, abs=1e-9)
+        # argmax metrics are in [0, 1] and consistent with each other
+        assert 0.0 <= report["accuracy"] <= 1.0
+        assert 0.0 <= report["f1_macro"] <= 1.0
+
+    def test_perfect_predictions_score_perfectly(self):
+        df = _chain_df(n_sequences=2)
+        y = df.groupby("sequence_id")["event_type"].shift(-1)
+        # one-hot of the true next event; unscored rows get an arbitrary fill
+        perfect = pd.get_dummies(y.fillna("A")).astype(float)
+        report = validation_report(y, perfect, ["A", "B", "C"], test_min_position=4)
+        assert report["log_loss"] == pytest.approx(0.0, abs=1e-9)
+        assert report["accuracy"] == 1.0
+        assert report["f1_macro"] == 1.0
 
 
 class TestTestSetPrediction:
@@ -80,6 +93,25 @@ class TestTestSetPrediction:
         model = MarginalModel().fit(df)
         proba = predict_next_proba(model, df)
         assert sorted(proba.index) == ["S0", "S1"]
+
+    def test_predict_next_proba_uses_full_history(self):
+        """Regression: last-row predictions must equal the full-frame
+        predictions at those rows (slicing rows first would erase lags)."""
+        from eventflow.modeling import CatBoostNextEvent
+
+        df = _chain_df(n_sequences=3)
+        model = CatBoostNextEvent(
+            n_lags=3, min_position=0, iterations=10, learning_rate=0.3
+        ).fit(df)
+        full = model.predict_proba(df)
+        last = (
+            df["event_index"]
+            == df.groupby("sequence_id")["event_index"].transform("max")
+        ).to_numpy()
+        expected = full[last].to_numpy()
+        assert np.allclose(
+            predict_next_proba(model, df).sort_index().to_numpy(), expected
+        )
 
     def test_score_test_reads_labels(self, tmp_path):
         proba = pd.DataFrame(

@@ -29,9 +29,9 @@ from catboost import CatBoostClassifier, Pool
 from eventflow.processing import get_categorical_column_names
 from eventflow.utils import SEED
 
-# Raw, per-row context fields fed to tabular models as-is. Sensor columns are
-# deliberately absent for now; they are the first dataset expansion step.
-CONTEXT_COLUMNS: tuple[str, ...] = (
+# Categorical per-event context fields (always present, never missing). The
+# reduced-column mode for tabular models: event identity lags + these fields.
+EVENT_CONTEXT_COLUMNS: tuple[str, ...] = (
     "subsystem",
     "severity",
     "shift_code",
@@ -158,11 +158,23 @@ class CatBoostNextEvent(NextEventModel):
         Drop training transitions before this ``event_index`` — the first
         ~50 positions have a different event mix (EDA) and test prefixes are
         all >= 90 events long.
+    context_only:
+        Restrict the snapshot to event identity lags plus
+        ``EVENT_CONTEXT_COLUMNS``. The default (False) uses every column
+        except ``sequence_id`` — sensors, timestamp, event_index — whose
+        missing values CatBoost handles natively.
     """
 
-    def __init__(self, n_lags: int = 5, min_position: int = 50, **params):
+    def __init__(
+        self,
+        n_lags: int = 5,
+        min_position: int = 50,
+        context_only: bool = False,
+        **params,
+    ):
         self.n_lags = n_lags
         self.min_position = min_position
+        self.context_only = context_only
         self.params: dict = {
             "loss_function": "MultiClass",
             "eval_metric": "MultiClass",
@@ -182,7 +194,14 @@ class CatBoostNextEvent(NextEventModel):
     def _build_features(self, histories: pd.DataFrame) -> pd.DataFrame:
         sdf, order = _sorted_copy(histories)
         grouped = sdf.groupby("sequence_id", sort=False)
-        out = {column: sdf[column] for column in CONTEXT_COLUMNS if column in sdf}
+        if self.context_only:
+            out = {
+                column: sdf[column] for column in EVENT_CONTEXT_COLUMNS if column in sdf
+            }
+        else:
+            out = {
+                column: sdf[column] for column in sdf.columns if column != "sequence_id"
+            }
         for k in range(self.n_lags):
             out[f"event_lag_{k}"] = grouped["event_type"].shift(k).fillna(START_TOKEN)
             if "subsystem" in sdf:

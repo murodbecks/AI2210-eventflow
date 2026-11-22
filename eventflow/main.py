@@ -34,10 +34,10 @@ import pandas as pd
 
 from eventflow.evaluate import (
     TEST_MIN_POSITION,
-    log_loss_report,
     predict_next_proba,
     score_test,
     split_sequences,
+    validation_report,
 )
 from eventflow.modeling import (
     CatBoostNextEvent,
@@ -138,14 +138,14 @@ def run(
         "test_min_position": test_min_position,
     }
 
-    metrics = log_loss_report(y_val, proba, classes, **report_kwargs)
+    metrics = validation_report(y_val, proba, classes, **report_kwargs)
     baselines = {}
     for name, baseline in (
         ("marginal", MarginalModel()),
         ("previous_event", PreviousEventModel()),
     ):
         baseline.fit(splits["train"])
-        baselines[name] = log_loss_report(
+        baselines[name] = validation_report(
             y_val,
             baseline.predict_proba(splits["val"]).reset_index(drop=True),
             classes,
@@ -192,11 +192,7 @@ def _summary(name: str, result: dict, minutes: float) -> dict:
     """JSON-serialisable view of one run (the experiment log record)."""
 
     def view(metrics: dict) -> dict:
-        return {
-            k: round(v, 4)
-            for k, v in metrics.items()
-            if k.startswith(("log_loss", "n"))
-        }
+        return {k: round(v, 4) for k, v in metrics.items() if k != "per_class_cost"}
 
     return {
         "name": name,
@@ -258,6 +254,8 @@ def log_validation(tracker, result: dict) -> None:
         {
             "val/log_loss": metrics["log_loss"],
             "val/log_loss_last": metrics.get("log_loss_last"),
+            "val/accuracy": metrics["accuracy"],
+            "val/f1_macro": metrics["f1_macro"],
         }
     )
     tracker.log(
@@ -383,6 +381,7 @@ def main(argv: list[str] | None = None) -> None:
         "protocol": "val",
         "model": args.model,
         "params": getattr(model, "params", {}),
+        "context_only": getattr(model, "context_only", False),
         "seed": args.seed,
         "n_val_sequences": args.n_val_sequences,
         "subsample": args.subsample,

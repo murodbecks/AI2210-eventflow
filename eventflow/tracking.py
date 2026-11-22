@@ -4,8 +4,8 @@ Naming
 ------
 - wandb project: ``bayesed-AI2210-eventflow/eventflow`` (shared team project;
   override with ``WANDB_ENTITY`` / ``WANDB_PROJECT``)
-- group:  ``<experiment>@fv<FEATURES_VERSION>``, e.g. ``X2-rows-since@fv2``
-- run:    ``<group>-s<seed>``, e.g. ``X2-rows-since@fv2-s42``
+- group:  ``<experiment>@fv<FEATURES_VERSION>``, e.g. ``E6-rows-since@fv2``
+- run:    ``<group>-s<seed>``, e.g. ``E6-rows-since@fv2-s42``
 - run id: 8 random hex characters (the wandb id and the record file suffix)
 
 Grouping by experiment + feature version, never by "batch", means every seed

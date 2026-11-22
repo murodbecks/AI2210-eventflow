@@ -4,7 +4,7 @@
 # Usage:
 #   scripts/slurm/submit_experiments.sh <selection flags> [-- <extra sbatch flags>]
 #
-#   scripts/slurm/submit_experiments.sh --only E5-full,X2-rows-since
+#   scripts/slurm/submit_experiments.sh --only E5-full,E6-rows-since
 #   scripts/slurm/submit_experiments.sh --tag hyperparam --seeds 42,43
 #   scripts/slurm/submit_experiments.sh --only H1-depth8 -- --mem=64G --time=04:00:00
 #   DRY_RUN=1 scripts/slurm/submit_experiments.sh --only E5-full   # print, don't submit

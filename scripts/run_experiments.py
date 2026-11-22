@@ -21,8 +21,8 @@ Usage:
     uv run python scripts/run_experiments.py --smoke --only E1  # quick sanity run
 
     # Slurm array support (see scripts/slurm/submit_experiments.sh):
-    uv run python scripts/run_experiments.py --only E5-full,X2-rows-since --count-tasks
-    uv run python scripts/run_experiments.py --only E5-full,X2-rows-since --task-index 3
+    uv run python scripts/run_experiments.py --only E5-full,E6-rows-since --count-tasks
+    uv run python scripts/run_experiments.py --only E5-full,E6-rows-since --task-index 3
 
 --smoke shrinks every experiment (subsample, fewer iterations, wandb off) so
 the full pipeline can be verified in minutes; feature-group definitions are

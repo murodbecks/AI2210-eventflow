@@ -15,7 +15,7 @@ task) into one table per experiment at a feature version:
 Usage:
     uv run python scripts/summarize.py                          # current fv
     uv run python scripts/summarize.py --metric log_loss_final
-    uv run python scripts/summarize.py --only E5-full,X2-rows-since
+    uv run python scripts/summarize.py --only E5-full,E6-rows-since
     uv run python scripts/summarize.py --all-versions
     uv run python scripts/summarize.py --runs                   # per-run rows
 

@@ -1,12 +1,12 @@
 {
-  "run_id": "20261110_150502-b710d0",
-  "run_name": "X2-rows-since@fv2-s43",
-  "group": "X2-rows-since@fv2",
-  "experiment": "X2-rows-since",
-  "seed": 43,
+  "run_id": "20261110_150054-343418",
+  "run_name": "E6-rows-since@fv2-s42",
+  "group": "E6-rows-since@fv2",
+  "experiment": "E6-rows-since",
+  "seed": 42,
   "baseline": "E5-full",
   "features_version": 2,
-  "timestamp": "2026-11-10T15:06:36+04:00",
+  "timestamp": "2026-11-10T15:03:28+04:00",
   "author": "ibrahim",
   "git_commit": "29db026",
   "git_branch": "ibrahim",
@@ -17,24 +17,24 @@
   "imported_from": "results/legacy/x1_x2_runs.csv",
   "imported_name": "X2-rows-since",
   "metrics": {
-    "log_loss_test_like": 1.455150358542933,
-    "log_loss_final": 1.4488629925438141,
-    "log_loss": 1.536869034633899,
+    "log_loss_test_like": 1.4558548686520845,
+    "log_loss_final": 1.4652493064601773,
+    "log_loss": 1.5320904990150055,
     "best_iteration": 2999,
-    "n": 92126,
+    "n": 91998,
     "n_final": 500,
-    "n_test_like": 47626
+    "n_test_like": 47498
   },
   "per_class_cost": {},
   "baselines": {
-    "constant_marginal": 2.242688488159444,
-    "constant_marginal_test_like": 2.1541131492085137,
-    "previous_event": 1.841668219674668,
-    "previous_event_test_like": 1.7672854184442914
+    "constant_marginal": 2.2436737066091683,
+    "constant_marginal_test_like": 2.1586708794257414,
+    "previous_event": 1.8396472094083183,
+    "previous_event_test_like": 1.7633547332619732
   },
   "rollout": null,
   "config": {
-    "name": "X2-rows-since",
+    "name": "E6-rows-since",
     "features": {
       "feature_groups": [
         "last_events",
@@ -82,6 +82,7 @@
     "tags": [
       "features"
     ],
-    "seed": 43
-  }
+    "seed": 42
+  },
+  "renamed_from": "X2-rows-since"
 }

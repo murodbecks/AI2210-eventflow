@@ -81,10 +81,25 @@ def resolve_thread_count(thread_count: int) -> int:
         return -1
 
 
+def gpu_allocated() -> bool:
+    """Whether a visible GPU is ours to use.
+
+    Outside Slurm, anything visible is fair game. Inside a Slurm job, only
+    GPUs requested with ``--gres`` count: this cluster does not hide the
+    node's other GPUs, so a job without an allocation would otherwise borrow
+    one that belongs to someone else's job.
+    """
+    if "SLURM_JOB_ID" not in os.environ:
+        return True
+    return os.environ.get("SLURM_GPUS_ON_NODE", "0") not in ("", "0")
+
+
 def resolve_task_type(task_type: str) -> str:
-    """Map ``"auto"`` to GPU when CatBoost can see a CUDA device, else CPU."""
+    """Map ``"auto"`` to GPU when an allocated CUDA device is visible, else CPU."""
     if task_type != "auto":
         return task_type
+    if not gpu_allocated():
+        return "CPU"
     try:
         from catboost.utils import get_gpu_device_count
 

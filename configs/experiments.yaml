@@ -11,7 +11,7 @@
 #   uv run python scripts/run_experiments.py --list
 #   uv run python scripts/run_experiments.py --only E1,E2
 #   uv run python scripts/run_experiments.py --smoke --only E1,R1 --no-wandb
-#   scripts/slurm/submit_experiments.sh --only E5-full,X2-rows-since   # Slurm array
+#   scripts/slurm/submit_experiments.sh --only E5-full,E6-rows-since   # Slurm array
 #   uv run python scripts/summarize.py                                  # compare
 #
 # Every experiment runs once per seed below (split, early-stopping subset and
@@ -27,7 +27,7 @@ seeds: [42, 43, 44]
 
 defaults:
   features:
-    # Current best CatBoost feature set (= X2-rows-since). Everything that
+    # Current best CatBoost feature set (= E6-rows-since). Everything that
     # inherits these defaults is measured on top of the best features.
     feature_groups: [last_events, streaks, window_shares, time_since_last, rows_since_last, gaps, expanding, event_context, system, sensors]
     last_k: 5
@@ -43,7 +43,7 @@ defaults:
     depth: 6
     l2_leaf_reg: 3.0
   use_wandb: true
-  baseline: X2-rows-since       # paired-delta reference in scripts/summarize.py
+  baseline: E6-rows-since       # paired-delta reference in scripts/summarize.py
   tags: [ladder]
 
 experiments:
@@ -73,6 +73,14 @@ experiments:
   E5-full:
     features:
       feature_groups: [last_events, streaks, window_shares, time_since_last, gaps, expanding, event_context, system, sensors]
+    tags: [ladder]
+
+  # E5-full + rows_since_last (event-count recency, 14 columns). Current
+  # baseline; its feature set is also the `defaults`. Pinned explicitly so it
+  # keeps this meaning if `defaults` move on. (Was "X2-rows-since".)
+  E6-rows-since:
+    features:
+      feature_groups: [last_events, streaks, window_shares, time_since_last, rows_since_last, gaps, expanding, event_context, system, sensors]
     tags: [ladder]
 
   # ---- framing ablations on the full feature set ----
@@ -105,14 +113,6 @@ experiments:
       temperature: 1.0
       max_prefixes: 100
     tags: [rollout]
-
-  # ---- feature additions on top of E5-full ----
-  # X2: E5-full + rows_since_last (event-count recency, 14 columns).
-  # Current baseline: its feature set is now the `defaults`.
-  X2-rows-since:
-    features:
-      feature_groups: [last_events, streaks, window_shares, time_since_last, rows_since_last, gaps, expanding, event_context, system, sensors]
-    tags: [features]
 
   # ---- hyperparameter candidates on the full feature set ----
   H1-depth8:

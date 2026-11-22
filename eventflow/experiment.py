@@ -267,7 +267,7 @@ def _wandb_init(
             | context
             | {"run_id": run_id, "config_fp": config_fingerprint(config.to_dict())},
             tags=[*config.tags, f"fv{version}", context["author"]],
-            reinit=True,
+            reinit="finish_previous",
         )
     except Exception as exc:  # wandb may fail for many reasons; never block training  # noqa: BLE001
         logger.warning("wandb unavailable (%s); logging disabled.", exc)

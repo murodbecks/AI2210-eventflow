@@ -1,3 +1,3 @@
-metric,experiment,features_version,n_seeds,mean,std,baseline,n_paired,delta_mean,delta_std,dirty_runs,commits
-log_loss_test_like,X2-rows-since,2,3,1.4592981220860786,0.006583444211344874,E5-full,3,-0.017329132703764055,0.0018424504309383094,0,29db026
-log_loss_test_like,E5-full,2,3,1.4766272547898425,0.008242236176039171,E5-full,0,,,0,29db026
+metric,experiment,features_version,n_seeds,mean,std,baseline,n_paired,delta_mean,delta_std,dirty_runs,stale_runs,commits
+log_loss_test_like,E6-rows-since,2,3,1.4593845396805218,0.0067706362481522505,E6-rows-since,0,,,0,0,620410c
+log_loss_test_like,E5-full,2,3,1.4766962308914628,0.00817934294317194,E6-rows-since,3,0.01731169121094056,0.001590032697216585,0,0,620410c

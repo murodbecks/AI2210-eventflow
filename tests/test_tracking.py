@@ -11,7 +11,11 @@ import pytest
 from eventflow import features as features_module
 from eventflow.config import ExperimentConfig, FeatureConfig
 from eventflow.experiment import ExperimentResult
-from eventflow.models.catboost_model import resolve_thread_count
+from eventflow.models.catboost_model import (
+    gpu_allocated,
+    resolve_task_type,
+    resolve_thread_count,
+)
 from eventflow.tracking import (
     config_fingerprint,
     group_name,
@@ -163,3 +167,15 @@ def test_summary_excludes_runs_of_an_older_definition(tmp_path):
     assert row["n_seeds"] == 1
     assert row["mean"] == pytest.approx(2.0)
     assert row["stale_runs"] == 2
+
+
+def test_no_gpu_inside_slurm_without_allocation(monkeypatch):
+    monkeypatch.setenv("SLURM_JOB_ID", "1")
+    monkeypatch.delenv("SLURM_GPUS_ON_NODE", raising=False)
+    assert not gpu_allocated()
+    assert resolve_task_type("auto") == "CPU"
+    monkeypatch.setenv("SLURM_GPUS_ON_NODE", "1")
+    assert gpu_allocated()
+    monkeypatch.delenv("SLURM_JOB_ID")
+    monkeypatch.delenv("SLURM_GPUS_ON_NODE")
+    assert gpu_allocated()

@@ -69,10 +69,10 @@ models/, results/predictions/  # saved models and test probabilities (git-ignore
 
 Experiments are defined in [`configs/experiments.yaml`](configs/experiments.yaml):
 shared `defaults` are deep-merged into each named experiment (feature ladder
-`E*`, framing ablations `A*`, rollouts `R*`, feature additions `X*`,
-hyperparameters `H*`). Each run trains on all transition rows (respecting
-`min_position`/`stride`) with early stopping on a 5% subset of training
-sequences, scores a held-out sequence group and optionally runs a recursive
+`E*` (each step adds one feature family; new features become the next `E`
+step), framing ablations `A*`, rollouts `R*`, hyperparameters `H*`). Each run trains on all
+transition rows (respecting `min_position`/`stride`) with early stopping on a
+5% subset of training sequences, scores a held-out sequence group and optionally runs a recursive
 rollout evaluation.
 
 Every experiment runs once per seed in the YAML's `seeds` (3 by default). The
@@ -85,9 +85,9 @@ experiments are compared seed-by-seed (paired).
 | | name | example |
 |---|---|---|
 | wandb project | `bayesed-AI2210-eventflow/eventflow` (shared team project) | |
-| wandb group | `<experiment>@fv<FEATURES_VERSION>` | `X2-rows-since@fv2` |
-| wandb run | `<group>-s<seed>` | `X2-rows-since@fv2-s42` |
-| run record | `results/runs/<run>-<run id>.json` | `X2-rows-since@fv2-s42-1a2b3c4d.json` |
+| wandb group | `<experiment>@fv<FEATURES_VERSION>` | `E6-rows-since@fv2` |
+| wandb run | `<group>-s<seed>` | `E6-rows-since@fv2-s42` |
+| run record | `results/runs/<run>-<run id>.json` | `E6-rows-since@fv2-s42-1a2b3c4d.json` |
 
 - **Groups are per experiment, not per invocation**: seeds run on different
   days, by different people or as parallel Slurm tasks all land in one group.
@@ -122,12 +122,14 @@ uv run python scripts/run_experiments.py --smoke --only E1-core  # minutes-fast 
 ```
 
 Don't run full experiments on the login node: submit them to Slurm. Each
-(experiment, seed) becomes one array task (defaults: `ws-ia`, 8 CPUs, 32 GB,
-2 h; `ws-ia` allows 24 CPUs per user, so 3 tasks run at once; extra sbatch
-flags go after `--`):
+(experiment, seed) becomes one array task (defaults: `ws-ia`, 1 GPU, 8 CPUs,
+16 GB, 2 h; a CatBoost run takes ~2 min on GPU and peaks at ~9.4 GB). `ws-ia`
+allows 24 CPUs / ~110 GB per user; extra sbatch flags go after `--`.
+Inside Slurm, CatBoost only uses a GPU the job was actually allocated (the
+cluster does not hide the node's other GPUs):
 
 ```bash
-scripts/slurm/submit_experiments.sh --only E5-full,X2-rows-since
+scripts/slurm/submit_experiments.sh --only E5-full,E6-rows-since
 scripts/slurm/submit_experiments.sh --tag hyperparam -- --mem=64G --time=04:00:00
 DRY_RUN=1 scripts/slurm/submit_experiments.sh --only E5-full   # show the sbatch command only
 ```
@@ -140,20 +142,20 @@ queued. Logs go to `logs/slurm/`.
 
 ```bash
 uv run python scripts/summarize.py                          # current fv, log_loss_test_like
-uv run python scripts/summarize.py --only X2-rows-since --runs
+uv run python scripts/summarize.py --only E6-rows-since --runs
 uv run python scripts/summarize.py --metric log_loss_final --all-versions
 ```
 
 ```
-   experiment  fv  seeds      mean ± std baseline Δ vs baseline (paired)  dirty commits
-X2-rows-since   2      3 1.4593 ± 0.0066  E5-full -0.0173 ± 0.0018 (n=3)      0 29db026
-      E5-full   2      3 1.4766 ± 0.0082        -                      -      0 29db026
+   experiment  fv  seeds      mean ± std      baseline Δ vs baseline (paired)  dirty  stale commits
+E6-rows-since   2      3 1.4594 ± 0.0068             -                      -      0      0 620410c
+      E5-full   2      3 1.4767 ± 0.0082 E6-rows-since  0.0173 ± 0.0016 (n=3)      0      0 620410c
 ```
 
 `Δ vs baseline` is the per-seed difference to the experiment's `baseline`
-(set in the YAML; default `X2-rows-since`, the current best feature set). Pairing removes most split-to-split
-noise: above, the seed std is ~0.007 but the paired delta is
--0.0173 ± 0.0018, so the gain is clearly real. Negative = better. Only the
+(set in the YAML; default `E6-rows-since`, the current best feature set). Pairing removes most split-to-split
+noise: above, the seed std is ~0.007 but E5-full is worse than E6 by
+0.0173 ± 0.0016 on every seed, so `rows_since_last` clearly helps. Negative = better. Only the
 latest run per (experiment, fv, seed) counts. `dirty` counts runs made with
 uncommitted changes: rerun those before reporting them.
 

@@ -165,3 +165,16 @@ experiments:
     model:
       use_features: true
     tags: [sequence]
+
+  # ---- phase 2: gated cells, same inputs and budget as S2 (the winner) ----
+  S3-gru-hybrid:
+    model_name: gru
+    model:
+      use_features: true
+    tags: [sequence]
+
+  S4-lstm-hybrid:
+    model_name: lstm
+    model:
+      use_features: true
+    tags: [sequence]

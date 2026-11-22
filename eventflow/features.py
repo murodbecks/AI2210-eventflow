@@ -178,7 +178,10 @@ def _build_window_shares(events: pd.DataFrame, config: FeatureConfig) -> pd.Data
 
     out = {}
     for window in config.window_sizes:
-        count_before_window = _per_sequence(one_hot, events).shift(window).fillna(0.0)
+        # Shift the running count (not the 0/1 flag) back by `window` rows.
+        count_before_window = (
+            _per_sequence(count_so_far, events).shift(window).fillna(0.0)
+        )
         count_in_window = count_so_far - count_before_window
         events_in_window = np.minimum(position, window).astype(float)
         for cls in classes:
@@ -202,6 +205,24 @@ def _build_time_since_last(events: pd.DataFrame, config: FeatureConfig) -> pd.Da
         last_seen_incl_now = _per_sequence(time_of_cls, events).ffill()
         last_seen_before_now = _per_sequence(last_seen_incl_now, events).shift(1)
         out[f"time_since_{cls}"] = now - last_seen_before_now
+    return pd.DataFrame(out, index=events.index)
+
+
+def _build_rows_since_last(events: pd.DataFrame, config: FeatureConfig) -> pd.DataFrame:
+    """``rows_since_{class}``: events since that class last occurred (0 = now).
+
+    The row-count counterpart of ``time_since_last``: counting events instead
+    of time exposes event-count periodicity (e.g. scheduled MAINTENANCE_CHECK
+    about every 25-35 events) and phase length. NaN until the class has been
+    seen once in the sequence.
+    """
+    classes = _event_classes(events, config)
+    position = _position_in_sequence(events)
+    out = {}
+    for cls in classes:
+        position_of_cls = position.where(events["event_type"].eq(cls))
+        last_seen = _per_sequence(position_of_cls, events).ffill()
+        out[f"rows_since_{cls}"] = position - last_seen
     return pd.DataFrame(out, index=events.index)
 
 
@@ -303,6 +324,7 @@ FEATURE_GROUPS: dict[str, FeatureGroup] = {
         FeatureGroup("streaks", False, _build_streaks),
         FeatureGroup("window_shares", False, _build_window_shares),
         FeatureGroup("time_since_last", False, _build_time_since_last),
+        FeatureGroup("rows_since_last", False, _build_rows_since_last),
         FeatureGroup("gaps", False, _build_gaps),
         FeatureGroup("expanding", False, _build_expanding),
         FeatureGroup("event_context", False, _build_event_context),

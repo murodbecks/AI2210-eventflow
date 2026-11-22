@@ -1,7 +1,9 @@
 """Train the final model on all training sequences and predict the test set.
 
 Uses one experiment from configs/experiments.yaml (default E5-full): stage A
-early-stops on 5% of the training sequences to pick the tree count, stage B refits on every training sequence with that many trees.
+early-stops on 5% of the training sequences to pick the iteration count
+(CatBoost trees, RNN epochs), stage B refits on every training sequence for
+that many iterations.
 The model is saved to models/ and the test-prefix probabilities to
 results/predictions/.
 
@@ -88,10 +90,10 @@ def main() -> None:
 
     train_df = pd.read_csv(REPO_ROOT / TRAIN_DATA_PATH)
     final = train_final_model(config, train_df)
-    logger.info("Refit on all sequences: %d trees", final.n_trees)
+    logger.info("Refit on all sequences: %d iterations", final.n_iterations)
 
     model_path = final.model.save(
-        args.model_dir / f"{stem}.cbm",
+        args.model_dir / f"{stem}{final.model.file_suffix}",
         extra=final.metadata() | context | {"run_id": run_id},
     )
     logger.info("Saved model to %s", model_path)
@@ -120,7 +122,8 @@ def main() -> None:
         "author": context["author"],
         "test_log_loss": report["log_loss"],
         "previous_event_baseline": prev_event,
-        "n_trees": final.n_trees,
+        "model_name": config.model_name,
+        "n_iterations": final.n_iterations,
         "n_test": report["n"],
         "model_path": _display_path(model_path),
         "predictions_path": _display_path(predictions_path),

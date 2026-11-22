@@ -4,9 +4,10 @@ Protocol (no validation fold is held out — model selection already happened
 on the seeded validation runs):
 
 1. **Stage A** — fit on 95% of training sequences with early stopping on the
-   other 5%. This picks the number of trees.
-2. **Stage B** — refit on *all* training sequences with that many trees and
-   no eval set.
+   other 5%. This picks the number of iterations (CatBoost trees, RNN
+   epochs).
+2. **Stage B** — refit on *all* training sequences for that many iterations
+   and no eval set (``NextEventModel.refit_params``).
 3. **Predict** — build the same causal features on the test prefixes and score
    the last observed row of each sequence (the row right before the event to
    predict).
@@ -22,11 +23,13 @@ from eventflow.config import ExperimentConfig, FeatureConfig
 from eventflow.experiment import (
     build_experiment_features,
     fit_with_early_stopping,
+    make_model,
+    model_history,
     resolve_feature_config,
 )
 from eventflow.features import build_features_cached
 from eventflow.framing import make_transitions, next_event_type, prediction_rows
-from eventflow.models.catboost_model import CatBoostNextEvent
+from eventflow.models.base import NextEventModel
 from eventflow.validation import (
     multiclass_log_loss,
     per_class_costs,
@@ -40,17 +43,18 @@ LABEL_COLUMN = "next_event"
 class FinalModel:
     """A model refit on all training sequences plus what is needed to serve it."""
 
-    model: CatBoostNextEvent
+    model: NextEventModel
     classes: list[str]
     feature_config: FeatureConfig
-    n_trees: int
+    n_iterations: int  # CatBoost trees / RNN epochs of the refit
     config: ExperimentConfig
 
     def metadata(self) -> dict:
         return {
             "experiment": self.config.name,
+            "model_name": self.config.model_name,
             "seed": self.config.seed,
-            "n_trees": self.n_trees,
+            "n_iterations": self.n_iterations,
             "feature_config": self.feature_config.cache_key_fields(),
             "min_position": self.config.min_position,
             "stride": self.config.stride,
@@ -67,7 +71,7 @@ def train_final_model(config: ExperimentConfig, train_df: pd.DataFrame) -> Final
     )
 
     stage_a = fit_with_early_stopping(config, features, masked_df, all_ids)
-    n_trees = int(stage_a.best_iteration_) + 1
+    best = int(stage_a.best_iteration_)
 
     X_all, y_all, _, _ = make_transitions(
         features,
@@ -75,15 +79,13 @@ def train_final_model(config: ExperimentConfig, train_df: pd.DataFrame) -> Final
         min_position=config.min_position,
         stride=config.stride,
     )
-    params = {k: v for k, v in config.model.items() if k != "early_stopping_rounds"}
-    params["iterations"] = n_trees
-    # No eval set here, so the wrapper drops early_stopping_rounds itself.
-    model = CatBoostNextEvent(random_seed=config.seed, **params).fit(X_all, y_all)
+    model = make_model(config, type(stage_a).refit_params(config.model, best))
+    model.fit(X_all, y_all, history=model_history(model, masked_df, features))
     return FinalModel(
         model=model,
         classes=classes,
         feature_config=feature_config,
-        n_trees=n_trees,
+        n_iterations=best + 1,
         config=config,
     )
 
@@ -97,7 +99,7 @@ def predict_sequences(
     """
     features = build_features_cached(df, feature_config)
     rows = prediction_rows(features, df)
-    proba = model.predict_proba(rows)
+    proba = model.predict_proba(rows, history=model_history(model, df, features))
     proba.index = pd.Index(
         df.loc[rows.index, "sequence_id"].to_numpy(), name="sequence_id"
     )

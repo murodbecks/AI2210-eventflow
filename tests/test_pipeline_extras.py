@@ -185,8 +185,8 @@ def test_final_train_predict_evaluate(synth_factory):
     )
 
     final = train_final_model(tiny_config(), train_df)
-    assert final.n_trees >= 1
-    assert final.model.model.tree_count_ == final.n_trees
+    assert final.n_iterations >= 1
+    assert final.model.model.tree_count_ == final.n_iterations
 
     proba = predict_sequences(final.model, final.feature_config, test_df)
     assert sorted(proba.index) == sorted(labels["sequence_id"])

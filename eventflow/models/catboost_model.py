@@ -10,7 +10,6 @@ Rationale for the defaults:
 """
 
 import json
-import os
 import warnings
 from pathlib import Path
 
@@ -18,8 +17,8 @@ import pandas as pd
 from catboost import CatBoostClassifier, CatBoostError, Pool
 from pandas.api.types import is_string_dtype
 
-from eventflow.models.base import NextEventModel
-from eventflow.utils import SEED
+from eventflow.models.base import NextEventModel, SequenceContext
+from eventflow.utils import SEED, gpu_allocated, resolve_thread_count
 
 DEFAULT_PARAMS: dict = {
     "loss_function": "MultiClass",
@@ -66,34 +65,6 @@ def _jsonable(value) -> bool:
     return True
 
 
-def resolve_thread_count(thread_count: int) -> int:
-    """Map ``-1`` to the CPUs this process may run on.
-
-    CatBoost's own ``-1`` counts every core of the machine, which on a shared
-    Slurm node is far more than the job's allocation and makes parallel array
-    tasks fight over cores. The CPU affinity mask respects the allocation.
-    """
-    if thread_count != -1:
-        return thread_count
-    try:
-        return len(os.sched_getaffinity(0))
-    except AttributeError:  # not available on macOS / Windows
-        return -1
-
-
-def gpu_allocated() -> bool:
-    """Whether a visible GPU is ours to use.
-
-    Outside Slurm, anything visible is fair game. Inside a Slurm job, only
-    GPUs requested with ``--gres`` count: this cluster does not hide the
-    node's other GPUs, so a job without an allocation would otherwise borrow
-    one that belongs to someone else's job.
-    """
-    if "SLURM_JOB_ID" not in os.environ:
-        return True
-    return os.environ.get("SLURM_GPUS_ON_NODE", "0") not in ("", "0")
-
-
 def resolve_task_type(task_type: str) -> str:
     """Map ``"auto"`` to GPU when an allocated CUDA device is visible, else CPU."""
     if task_type != "auto":
@@ -111,6 +82,8 @@ def resolve_task_type(task_type: str) -> str:
 class CatBoostNextEvent(NextEventModel):
     """Thin wrapper around :class:`CatBoostClassifier` for next-event prediction."""
 
+    file_suffix = ".cbm"
+
     def __init__(self, **params):
         self.params = DEFAULT_PARAMS | params
         self.model: CatBoostClassifier | None = None
@@ -126,6 +99,8 @@ class CatBoostNextEvent(NextEventModel):
         y: pd.Series,
         X_eval: pd.DataFrame | None = None,
         y_eval: pd.Series | None = None,
+        *,
+        history: SequenceContext | None = None,  # unused: tabular model
     ) -> "CatBoostNextEvent":
         self.classes_ = sorted(pd.unique(y.dropna()).tolist())
         prepared, cat_features = prepare_frame(X)
@@ -178,6 +153,13 @@ class CatBoostNextEvent(NextEventModel):
         )
         return self
 
+    @staticmethod
+    def refit_params(params: dict, best_iteration: int) -> dict:
+        """Same params with ``best_iteration + 1`` trees and no early stopping."""
+        refit = {k: v for k, v in params.items() if k != "early_stopping_rounds"}
+        refit["iterations"] = int(best_iteration) + 1
+        return refit
+
     def save(self, path: str | Path, extra: dict | None = None) -> Path:
         """Save the CatBoost model (``.cbm``) plus a JSON sidecar of metadata.
 
@@ -214,7 +196,12 @@ class CatBoostNextEvent(NextEventModel):
         wrapper.best_iteration_ = meta.get("best_iteration")
         return wrapper
 
-    def predict_proba(self, X: pd.DataFrame) -> pd.DataFrame:
+    def predict_proba(
+        self,
+        X: pd.DataFrame,
+        *,
+        history: SequenceContext | None = None,  # unused: tabular model
+    ) -> pd.DataFrame:
         if self.model is None:
             raise RuntimeError("Model is not fitted.")
         prepared, _ = prepare_frame(X)

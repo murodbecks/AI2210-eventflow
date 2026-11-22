@@ -33,7 +33,7 @@ from scipy.spatial.distance import jensenshannon
 
 from eventflow.config import FeatureConfig
 from eventflow.features import SENSOR_COLUMNS, build_features
-from eventflow.models.base import NextEventModel
+from eventflow.models.base import NextEventModel, SequenceContext
 from eventflow.validation import EPS
 
 CONTEXT_COLUMNS = ("severity", "shift_code", "operator_group")
@@ -196,7 +196,12 @@ class RecursiveForecaster:
             last_rows = history[last_pos == history["event_index"]]
             X_last = features.loc[last_rows.index]
 
-            proba = self.model.predict_proba(X_last)
+            if getattr(self.model, "uses_history", False):
+                proba = self.model.predict_proba(
+                    X_last, history=SequenceContext(history, features)
+                )
+            else:
+                proba = self.model.predict_proba(X_last)
             p = proba.to_numpy().copy()
             if temperature != 1.0:
                 p = np.clip(p, EPS, None) ** (1.0 / temperature)

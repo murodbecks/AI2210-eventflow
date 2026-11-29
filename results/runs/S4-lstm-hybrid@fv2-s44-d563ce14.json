@@ -1,0 +1,108 @@
+{
+  "run_id": "d563ce14",
+  "run_name": "S4-lstm-hybrid@fv2-s44",
+  "group": "S4-lstm-hybrid@fv2",
+  "experiment": "S4-lstm-hybrid",
+  "seed": 44,
+  "baseline": "E6-rows-since",
+  "config_fp": "889db430e4",
+  "features_version": 2,
+  "timestamp": "2026-11-22T21:17:58+04:00",
+  "author": "faizr206",
+  "git_commit": "04ca372",
+  "git_branch": "faiz/sequence-models",
+  "git_dirty": false,
+  "host": "ws-l4-002",
+  "slurm_job_id": "315310",
+  "slurm_array_task_id": "11",
+  "metrics": {
+    "log_loss": 1.5331161004997114,
+    "n": 92906,
+    "log_loss_final": 1.4412743588211947,
+    "n_final": 500,
+    "log_loss_test_like": 1.4506094106271732,
+    "n_test_like": 48406,
+    "best_iteration": 32,
+    "seed": 44
+  },
+  "per_class_cost": {
+    "CONTROL_ALERT": 4.315006968043151,
+    "ROUTINE_CHECK": 3.9110020082818924,
+    "PRESSURE_WARNING": 3.793355066828463,
+    "LOAD_DECREASE": 3.3291080356465774,
+    "LOAD_INCREASE": 2.8177241209120725,
+    "SENSOR_RESET": 2.696978309793717,
+    "EMERGENCY_STOP": 2.4879371319848693,
+    "COMPONENT_REPLACED": 2.4700713169879527,
+    "COOLING_ACTIVATED": 2.1142724937854003,
+    "VIBRATION_WARNING": 1.6501280574267057,
+    "MAINTENANCE_CHECK": 1.6326296402261948,
+    "TEMP_WARNING": 1.5027636142751688,
+    "COOLING_FAULT": 1.0532761167101727,
+    "RECOVERY": 0.4422869061666434
+  },
+  "baselines": {
+    "constant_marginal": 2.245362133067002,
+    "previous_event": 1.8393616977796547,
+    "constant_marginal_test_like": 2.169446133410947,
+    "previous_event_test_like": 1.7825237606751423
+  },
+  "rollout": null,
+  "config": {
+    "name": "S4-lstm-hybrid",
+    "features": {
+      "feature_groups": [
+        "last_events",
+        "streaks",
+        "window_shares",
+        "time_since_last",
+        "rows_since_last",
+        "gaps",
+        "expanding",
+        "event_context",
+        "system",
+        "sensors"
+      ],
+      "last_k": 5,
+      "window_sizes": [
+        10,
+        20,
+        50
+      ],
+      "event_classes": null,
+      "use_cache": true,
+      "cache_dir": "data/cache"
+    },
+    "min_position": 50,
+    "stride": 1,
+    "n_val_sequences": 500,
+    "sequence_subsample": null,
+    "eval_fraction": 0.05,
+    "sensor_dropout": 0.0,
+    "sensor_dropout_length": 10,
+    "model_name": "lstm",
+    "model": {
+      "hidden_size": 128,
+      "num_layers": 2,
+      "emb_dim": 16,
+      "dropout": 0.2,
+      "use_features": true,
+      "lr": 0.001,
+      "weight_decay": 0.0001,
+      "batch_size": 64,
+      "max_epochs": 40,
+      "patience": 5,
+      "grad_clip": 1.0
+    },
+    "rollout": null,
+    "save_model": false,
+    "model_dir": "models",
+    "use_wandb": true,
+    "group": null,
+    "baseline": "E6-rows-since",
+    "tags": [
+      "sequence"
+    ],
+    "seed": 44
+  }
+}

@@ -1,0 +1,108 @@
+{
+  "run_id": "99b881fa",
+  "run_name": "S3-gru-hybrid@fv2-s42",
+  "group": "S3-gru-hybrid@fv2",
+  "experiment": "S3-gru-hybrid",
+  "seed": 42,
+  "baseline": "E6-rows-since",
+  "config_fp": "06f22429e7",
+  "features_version": 2,
+  "timestamp": "2026-11-22T21:11:17+04:00",
+  "author": "faizr206",
+  "git_commit": "04ca372",
+  "git_branch": "faiz/sequence-models",
+  "git_dirty": false,
+  "host": "ws-l1-004",
+  "slurm_job_id": "315322",
+  "slurm_array_task_id": "6",
+  "metrics": {
+    "log_loss": 1.5253339074974936,
+    "n": 91998,
+    "log_loss_final": 1.4551203169748805,
+    "n_final": 500,
+    "log_loss_test_like": 1.4360935327529225,
+    "n_test_like": 47498,
+    "best_iteration": 38,
+    "seed": 42
+  },
+  "per_class_cost": {
+    "CONTROL_ALERT": 4.292658450710827,
+    "ROUTINE_CHECK": 3.963797798003702,
+    "PRESSURE_WARNING": 3.894233066538248,
+    "LOAD_DECREASE": 3.310495201706067,
+    "LOAD_INCREASE": 2.8829520187214337,
+    "SENSOR_RESET": 2.7965498492781444,
+    "EMERGENCY_STOP": 2.5098472589082372,
+    "COMPONENT_REPLACED": 2.4512696169599777,
+    "COOLING_ACTIVATED": 2.2515368626131127,
+    "VIBRATION_WARNING": 1.6429210497602154,
+    "MAINTENANCE_CHECK": 1.62593632978399,
+    "TEMP_WARNING": 1.4135068450523596,
+    "COOLING_FAULT": 1.028128158854912,
+    "RECOVERY": 0.4414621019173119
+  },
+  "baselines": {
+    "constant_marginal": 2.2436737066091683,
+    "previous_event": 1.8396472094083183,
+    "constant_marginal_test_like": 2.1586708794257414,
+    "previous_event_test_like": 1.7633547332619732
+  },
+  "rollout": null,
+  "config": {
+    "name": "S3-gru-hybrid",
+    "features": {
+      "feature_groups": [
+        "last_events",
+        "streaks",
+        "window_shares",
+        "time_since_last",
+        "rows_since_last",
+        "gaps",
+        "expanding",
+        "event_context",
+        "system",
+        "sensors"
+      ],
+      "last_k": 5,
+      "window_sizes": [
+        10,
+        20,
+        50
+      ],
+      "event_classes": null,
+      "use_cache": true,
+      "cache_dir": "data/cache"
+    },
+    "min_position": 50,
+    "stride": 1,
+    "n_val_sequences": 500,
+    "sequence_subsample": null,
+    "eval_fraction": 0.05,
+    "sensor_dropout": 0.0,
+    "sensor_dropout_length": 10,
+    "model_name": "gru",
+    "model": {
+      "hidden_size": 128,
+      "num_layers": 2,
+      "emb_dim": 16,
+      "dropout": 0.2,
+      "use_features": true,
+      "lr": 0.001,
+      "weight_decay": 0.0001,
+      "batch_size": 64,
+      "max_epochs": 40,
+      "patience": 5,
+      "grad_clip": 1.0
+    },
+    "rollout": null,
+    "save_model": false,
+    "model_dir": "models",
+    "use_wandb": true,
+    "group": null,
+    "baseline": "E6-rows-since",
+    "tags": [
+      "sequence"
+    ],
+    "seed": 42
+  }
+}

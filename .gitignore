@@ -43,7 +43,7 @@ ENV/
 env.bak/
 venv.bak/
 # trained models and test-set predictions (regenerate with scripts/train_final.py)
-models/
+/models/
 results/predictions/
 
 # Slurm job logs

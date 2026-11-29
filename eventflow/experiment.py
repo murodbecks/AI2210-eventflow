@@ -332,21 +332,6 @@ def _log_to_wandb(run, result: ExperimentResult) -> None:
         scalars |= {f"per_class_cost/{k}": v for k, v in per_class.items()}
     if result.rollout is not None:
         scalars |= {f"rollout/{k}": v for k, v in result.rollout["metrics"].items()}
-        run.log({"rollout/per_horizon_ll": result.rollout["per_horizon_ll"]})
-    epochs = getattr(result.model, "history_", None) or []
-    if epochs:
-        run.define_metric("epoch/*", step_metric="epoch/epoch")
-    for record in epochs:
-        # Per-epoch training curves of neural models (line charts in wandb).
-        run.log(
-            {
-                f"epoch/{key}": value
-                for key, value in record.items()
-                if key != "epoch" and _is_scalar(value)
-            }
-            | {"epoch/epoch": record["epoch"]}
-        )
-    run.log(scalars)
 
     tables = {}
     if result.feature_importance is not None:
@@ -362,8 +347,31 @@ def _log_to_wandb(run, result: ExperimentResult) -> None:
         tables["per_class_cost"] = (
             per_class.rename("cost").rename_axis("true_class").reset_index()
         )
-    run.log({name: wandb.Table(dataframe=frame) for name, frame in tables.items()})
+
+    # Final metrics and tables go in ONE log call, before any curves, so they
+    # sit at step 0 for every run whatever the model or how many epochs it
+    # trained (runs at different steps get joined into lines, not bars).
+    final = scalars | {
+        name: wandb.Table(dataframe=frame) for name, frame in tables.items()
+    }
+    if result.rollout is not None:
+        final["rollout/per_horizon_ll"] = result.rollout["per_horizon_ll"]
+    run.log(final)
     run.summary.update(scalars)
+
+    # Per-epoch training curves of neural models, on their own x-axis.
+    epochs = getattr(result.model, "history_", None) or []
+    if epochs:
+        run.define_metric("epoch/*", step_metric="epoch/epoch")
+    for record in epochs:
+        run.log(
+            {
+                f"epoch/{key}": value
+                for key, value in record.items()
+                if key != "epoch" and _is_scalar(value)
+            }
+            | {"epoch/epoch": record["epoch"]}
+        )
 
 
 def run_experiment(

@@ -8,17 +8,20 @@ runs all share one protocol:
     load -> group split by sequence_id -> model.fit -> Log Loss report next
     to the spec baselines
 
-Use it programmatically (:func:`run`) or from the CLI::
+Use it programmatically (:func:`run`, :func:`train`, :func:`tune`) or from the CLI::
 
     uv run python -m eventflow.main --model catboost
     uv run python -m eventflow.main --model marginal --subsample 500
     uv run python -m eventflow.main --model catboost \
         --params '{"n_lags": 8}' --name catboost_lag8
+    uv run python -m eventflow.main --model gru --tune 30 --name gru-tune-00
 
 The default mode is a validation experiment tracked to wandb (the experiment
 log: metrics, curves, and the model's full configuration under ``params``).
-``--test`` switches to the final protocol: prepare the training and testing
-frames, fit on all training sequences, predict the test prefixes
+``--tune N`` replaces the single run by an Optuna search of ``N`` trials over
+the model's :data:`SEARCH_SPACES` entry, each trial a wandb run. ``--test``
+switches to the final protocol: prepare the training and testing frames, fit
+on all training sequences, predict the test prefixes
 (``results/predictions/<name>.csv``) and — only with the explicit
 ``--score-test`` — read the test labels and print the final Log Loss.
 """
@@ -140,6 +143,85 @@ def run(
     }
 
 
+def train(
+    model: NextEventModel,
+    name: str,
+    df: pd.DataFrame,
+    *,
+    n_val_sequences: int = 500,
+    seed: int = SEED,
+    track: bool = True,
+    group: str | None = None,
+    trial=None,
+) -> dict:
+    """One validation run of ``model`` on ``df``: fit, report, and — when
+    ``track`` — log it to wandb as run ``name`` (in group ``group``).
+
+    With an Optuna ``trial``, the model's early-stopping loss is reported
+    every epoch and the trial is pruned (``optuna.TrialPruned``) once it stays
+    clearly worse than the median trial. Returns the validation metrics.
+    """
+    if trial is not None:
+        from optuna import TrialPruned  # optuna stays optional for plain runs
+
+    tracker = (
+        None
+        if not track
+        else tracker_start(
+            name,
+            {
+                "protocol": "val",
+                "model": type(model).__name__,
+                "params": model.config,
+                "seed": seed,
+                "n_val_sequences": n_val_sequences,
+                "n_sequences": int(df["sequence_id"].nunique()),
+                "n_rows": len(df),
+                "study": group,
+                "trial": None if trial is None else trial.number,
+            },
+            group=group,
+        )
+    )
+    epoch = 0
+
+    def sink(payload, step):
+        """Streams the training curves to wandb; reports to a pruning trial."""
+        nonlocal epoch
+        if tracker:
+            tracker.log(payload, step=step)
+        if trial is not None and "train/holdout_loss" in payload:
+            epoch += 1
+            trial.report(payload["train/holdout_loss"], epoch)
+            if trial.should_prune():
+                raise TrialPruned
+
+    print(f"training {name} on {df['sequence_id'].nunique()} sequences ...", flush=True)
+    t0 = time.time()
+    model.logger = sink
+    try:
+        result = run(model, df=df, n_val_sequences=n_val_sequences, seed=seed)
+        if not getattr(model, "history_live_", False):
+            log_history(tracker, model)  # models that do not stream live (CatBoost)
+        log_validation(tracker, result)
+        log_features(tracker, model)
+    finally:
+        model.logger = None  # detach the sink; the fitted model stays tracker-free
+        if tracker:
+            tracker.finish()
+
+    metrics = {
+        key: round(value, 4)
+        for key, value in result["metrics"].items()
+        if key != "per_class_cost"
+    }
+    print(f"{name} ({(time.time() - t0) / 60:.1f} min): {json.dumps(metrics)}")
+    print(
+        f"previous-event baseline: {result['baselines']['previous_event']['log_loss']:.4f}"
+    )
+    return metrics
+
+
 # --- final test protocol ---
 def run_test(
     model: NextEventModel,
@@ -168,7 +250,7 @@ def run_test(
 
 
 # --- tracking ---
-def tracker_start(name: str, config: dict):
+def tracker_start(name: str, config: dict, group: str | None = None):
     """Start a wandb run; degrade to no-op (warn once) when unavailable."""
     load_env()
     try:
@@ -178,6 +260,7 @@ def tracker_start(name: str, config: dict):
             project=WANDB_PROJECT,
             entity=WANDB_ENTITY,
             name=name,
+            group=group,
             config=config,
             reinit="finish_previous",
         )
@@ -259,6 +342,162 @@ def log_features(tracker, model: NextEventModel) -> None:
     )
 
 
+# --- hyperparameter tuning ---
+# Search space per model: parameter -> (low, high, kind[, choices]) with kind
+# one of "int", "float", "float_log" (log-uniform) or "categorical" over
+# ``choices`` (a boolean is a categorical over [True, False]).
+_LAGGED_INPUTS = (
+    None,
+    None,
+    "categorical",
+    [("raw", "lags"), ("raw", "lags", "history")],
+)
+_SKIP_FIRST = (None, None, "categorical", [0, 50, 89])
+_WINDOWS = (None, None, "categorical", [(10, 20, 50), (5, 20, 80), (10, 30, 100)])
+
+SEARCH_SPACES: dict[str, dict[str, tuple]] = {
+    "catboost": {
+        "inputs": _LAGGED_INPUTS,
+        "n_lags": (0, 60, "int"),
+        "skip_first": _SKIP_FIRST,
+        "window_sizes": _WINDOWS,
+        "iterations": (500, 3000, "int"),
+        "learning_rate": (0.02, 0.3, "float_log"),
+        "depth": (4, 10, "int"),
+        "l2_leaf_reg": (0.5, 20.0, "float_log"),
+    },
+    "mlp": {
+        "inputs": _LAGGED_INPUTS,
+        "n_lags": (0, 80, "int"),
+        "skip_first": _SKIP_FIRST,
+        "window_sizes": _WINDOWS,
+        "hidden": (
+            None,
+            None,
+            "categorical",
+            [(128,), (256, 128), (512, 256), (512, 256, 128), (1024, 512)],
+        ),
+        "dropout": (0.0, 0.6, "float"),
+        "lr": (3e-5, 1e-2, "float_log"),
+        "weight_decay": (1e-7, 1e-1, "float_log"),
+        "batch_size": (None, None, "categorical", [512, 1024, 4096, 16384]),
+        "epochs": (15, 80, "int"),
+    },
+    "gru": {
+        "inputs": (None, None, "categorical", [("raw",), ("raw", "history")]),
+        "skip_first": _SKIP_FIRST,
+        "window_sizes": _WINDOWS,
+        "hidden": (None, None, "categorical", [32, 64, 128, 256, 512]),
+        "layers": (1, 4, "int"),
+        "emb_dim": (None, None, "categorical", [4, 8, 16, 32, 64]),
+        "dropout": (0.0, 0.6, "float"),
+        "lr": (3e-5, 1e-2, "float_log"),
+        "weight_decay": (1e-7, 1e-1, "float_log"),
+        "batch_size": (None, None, "categorical", [16, 32, 64, 128, 256]),
+        "epochs": (20, 80, "int"),
+        "schedule": (None, None, "categorical", ["constant", "warmup_cosine"]),
+        "grad_clip": (None, None, "categorical", [0.0, 0.5, 1.0, 5.0]),
+    },
+    "transformer": {
+        "inputs": _LAGGED_INPUTS,
+        "n_lags": (0, 80, "int"),
+        "skip_first": _SKIP_FIRST,
+        "window_sizes": _WINDOWS,
+        "d_model": (None, None, "categorical", [32, 64, 128, 256]),
+        "layers": (1, 6, "int"),
+        "heads": (None, None, "categorical", [2, 4, 8]),
+        "dropout": (0.0, 0.6, "float"),
+        "lr": (1e-5, 1e-2, "float_log"),
+        "weight_decay": (1e-7, 1e-1, "float_log"),
+        "batch_size": (None, None, "categorical", [16, 32, 64, 128]),
+        "epochs": (15, 80, "int"),
+        "schedule": (None, None, "categorical", ["constant", "warmup_cosine"]),
+        "grad_clip": (None, None, "categorical", [0.0, 1.0]),
+        "numeric_tokens": (None, None, "categorical", ["linear", "patch", "bins"]),
+        "patch_len": (None, None, "categorical", [2, 4, 8, 16, 32]),
+    },
+}
+PRUNE_AFTER = 5  # a neural trial may be pruned after this many epochs
+
+
+def suggest(trial, space: dict[str, tuple]) -> dict:
+    """Sample one point of a search space (see :data:`SEARCH_SPACES`)."""
+    params = {}
+    for name, (low, high, kind, *choices) in space.items():
+        if kind == "int":
+            params[name] = trial.suggest_int(name, low, high)
+        elif kind == "float":
+            params[name] = trial.suggest_float(name, low, high)
+        elif kind == "float_log":
+            params[name] = trial.suggest_float(name, low, high, log=True)
+        elif kind == "categorical":
+            params[name] = trial.suggest_categorical(name, choices[0])
+        else:
+            raise ValueError(f"Unknown search kind {kind!r} for {name!r}")
+    return params
+
+
+def tune(
+    model_name: str,
+    df: pd.DataFrame,
+    *,
+    n_trials: int,
+    study_name: str,
+    seed: int = SEED,
+    storage: str | None = None,
+    n_val_sequences: int = 500,
+    track: bool = True,
+    fixed: dict | None = None,
+) -> dict:
+    """Optuna search over ``SEARCH_SPACES[model_name]``: one validation run
+    (:func:`train`) per trial, all on the same split (``seed``), minimized on
+    the validation Log Loss.
+
+    Each trial is a wandb run ``{study_name}-t{NN}`` in group ``study_name``
+    (when ``track``). Neural trials report their early-stopping loss every
+    epoch and are pruned once it stays clearly worse than the median trial
+    (``PRUNE_AFTER`` epochs of warm-up); the validation split is scored only
+    at the end, so pruning never looks at it. ``fixed`` are model kwargs held
+    constant on top of the search (e.g. ``{"task_type": "GPU"}``); ``storage``
+    (e.g. ``sqlite:///tune.db``) makes the study resumable.
+    """
+    import optuna
+    from optuna.pruners import MedianPruner
+    from optuna.samplers import TPESampler
+
+    def objective(trial) -> float:
+        params = suggest(trial, SEARCH_SPACES[model_name]) | (fixed or {})
+        metrics = train(
+            make_model(model_name, **params),
+            f"{study_name}-t{trial.number:02d}",
+            df,
+            seed=seed,
+            n_val_sequences=n_val_sequences,
+            track=track,
+            group=study_name,
+            trial=trial,
+        )
+        print(f"[trial {trial.number:02d}] log_loss={metrics['log_loss']:.4f} {params}")
+        return metrics["log_loss"]
+
+    study = optuna.create_study(
+        direction="minimize",
+        sampler=TPESampler(seed=seed),
+        pruner=MedianPruner(n_warmup_steps=PRUNE_AFTER),
+        study_name=study_name,
+        storage=storage,
+        load_if_exists=bool(storage),
+    )
+    study.optimize(objective, n_trials=n_trials)
+    best = study.best_trial
+    print(f"[best] trial {best.number:02d}: log_loss={best.value:.4f} {best.params}")
+    return {
+        "best_trial": best.number,
+        "best_log_loss": best.value,
+        "best_params": best.params,
+    }
+
+
 # --- cli ---
 def main(argv: list[str] | None = None) -> None:
     """CLI: train one model (validation mode) or run the final test protocol."""
@@ -274,6 +513,19 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--n-val-sequences", type=int, default=500)
     parser.add_argument("--subsample", type=int, default=None)
     parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument(
+        "--tune",
+        type=int,
+        default=0,
+        metavar="N",
+        help="tune the model with Optuna for N trials instead of one run; "
+        "--name is the study name, --params hold kwargs fixed on top of the search",
+    )
+    parser.add_argument(
+        "--storage",
+        default=None,
+        help="with --tune: Optuna storage URL (e.g. sqlite:///tune.db) to resume a study",
+    )
     parser.add_argument(
         "--no-track",
         action="store_true",
@@ -344,42 +596,28 @@ def main(argv: list[str] | None = None) -> None:
         df = df[df["sequence_id"].isin(keep)].reset_index(drop=True)
         print(f"subsampled to {len(keep)} sequences", flush=True)
 
-    config = {
-        "protocol": "val",
-        "model": args.model,
-        "params": model.config,
-        "seed": args.seed,
-        "n_val_sequences": args.n_val_sequences,
-        "subsample": args.subsample,
-        "n_sequences": int(df["sequence_id"].nunique()),
-        "n_rows": len(df),
-    }
-    tracker = None if args.no_track else tracker_start(name, config)
-    if tracker:
-        model.logger = lambda payload, step: tracker.log(payload, step=step)
+    if args.tune:
+        tune(
+            args.model,
+            df,
+            n_trials=args.tune,
+            study_name=name,
+            seed=args.seed,
+            storage=args.storage,
+            n_val_sequences=args.n_val_sequences,
+            track=not args.no_track,
+            fixed=json.loads(args.params),
+        )
+        return
 
-    print(f"training {name} on {df['sequence_id'].nunique()} sequences ...", flush=True)
-    t0 = time.time()
-    result = run(model, df=df, n_val_sequences=args.n_val_sequences, seed=args.seed)
-    model.logger = None  # detach the sink; the fitted model stays tracker-free
-
-    metrics = {
-        key: round(value, 4)
-        for key, value in result["metrics"].items()
-        if key != "per_class_cost"
-    }
-    print(f"{name} ({(time.time() - t0) / 60:.1f} min): {json.dumps(metrics)}")
-    print(
-        f"previous-event baseline: {result['baselines']['previous_event']['log_loss']:.4f}"
+    train(
+        model,
+        name,
+        df,
+        n_val_sequences=args.n_val_sequences,
+        seed=args.seed,
+        track=not args.no_track,
     )
-
-    if not getattr(model, "history_live_", False):
-        # replay curves for models that do not stream them live (CatBoost)
-        log_history(tracker, model)
-    log_validation(tracker, result)
-    log_features(tracker, model)
-    if tracker:
-        tracker.finish()
 
 
 if __name__ == "__main__":

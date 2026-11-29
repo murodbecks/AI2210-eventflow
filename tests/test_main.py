@@ -1,9 +1,18 @@
-"""Tests for eventflow.main: run loop, model registry, tracking."""
+"""Tests for eventflow.main: run loop, model registry, tracking, tuning."""
 
+import numpy as np
 import pytest
 
-from eventflow.main import log_history, make_model, run
-from eventflow.modeling import CatBoostNextEvent, MarginalModel
+from eventflow.main import (
+    SEARCH_SPACES,
+    log_history,
+    make_model,
+    run,
+    suggest,
+    train,
+    tune,
+)
+from eventflow.modeling import CatBoostNextEvent, GRUNextEvent, MarginalModel
 from eventflow.utils import load_env
 
 
@@ -83,3 +92,56 @@ class TestTracking:
         monkeypatch.setenv("WANDB_API_KEY", "existing")
         load_env(env)
         assert os.environ["WANDB_API_KEY"] == "existing"
+
+
+class TestTuning:
+    def test_every_space_instantiates_its_model(self):
+        import optuna
+
+        for name, space in SEARCH_SPACES.items():
+            study = optuna.create_study(direction="minimize")
+            params = suggest(study.ask(), space)
+            assert set(params) == set(space)
+            model = make_model(name, **params)  # every suggestion is a valid model
+            assert model.config
+        with pytest.raises(ValueError, match="Unknown search kind"):
+            suggest(study.ask(), {"x": (0, 1, "magic")})
+
+    def test_tune_runs_trials_and_picks_the_best(self, synth_factory):
+        # 100-event sequences: transitions past skip_first=50 and the test-like
+        # view (>= 90 events) are both non-empty
+        df = synth_factory(seed=1, n_sequences=8, length=100)
+        best = tune(
+            "gru",
+            df,
+            n_trials=3,
+            study_name="tiny",
+            n_val_sequences=2,
+            track=False,
+            fixed={"epochs": 3},
+        )
+        assert np.isfinite(best["best_log_loss"])
+        assert set(best["best_params"]) == set(SEARCH_SPACES["gru"])
+
+    def test_pruned_trial_stops_training_after_the_report(self, event_df):
+        from optuna import TrialPruned
+
+        class PruneAfterTwoEpochs:
+            number = 0
+
+            def __init__(self):
+                self.reports = []
+
+            def report(self, value, step):
+                self.reports.append((step, value))
+
+            def should_prune(self):
+                return len(self.reports) >= 2
+
+        trial = PruneAfterTwoEpochs()
+        model = GRUNextEvent(skip_first=0, epochs=5, hidden=8, layers=1)
+        with pytest.raises(TrialPruned):
+            train(
+                model, "pruned", event_df, n_val_sequences=1, track=False, trial=trial
+            )
+        assert [step for step, _ in trial.reports] == [1, 2]  # one report per epoch

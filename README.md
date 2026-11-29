@@ -68,6 +68,9 @@ identities) and `"history"` or any subset of the history feature groups
 Each name is an ablation unit; the future-mutation tests in `tests/` guarantee
 causality.
 
+Tune a model with `--tune N` (Optuna over `SEARCH_SPACES` in `main.py`; each trial
+is a wandb run in the group named by `--name`, e.g. `gru-tune-00`).
+
 Model selection happens on validation only; the test labels are final
 evaluation, read only through `--score-test`. Runs are tracked to wandb
 (skip with `--no-track`) under

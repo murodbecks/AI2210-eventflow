@@ -21,6 +21,7 @@ dependencies = [
     "pytz>=2026.6",
     "catboost>=1.2.10",
     "wandb>=0.31.2",
+    "optuna>=5.1.0",
 ]
 
 [[tool.uv.index]]

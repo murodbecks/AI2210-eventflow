@@ -10,8 +10,8 @@ implements::
 ``predict_proba`` row ``t`` returns ``P(event_type[t+1] | events 0..t)`` of the
 same sequence, including each sequence's last row — exactly the test-time
 prediction. Because the interface speaks in raw histories, tabular models do
-their own framing internally while sequence models (transformer, added
-later) can skip it entirely; validation and training never care.
+their own framing internally while sequence models (the GRU) can skip it
+entirely; validation and training never care.
 
 Training/evaluation orchestration lives in :mod:`eventflow.main`.
 
@@ -28,7 +28,11 @@ import torch
 from catboost import CatBoostClassifier, Pool
 from torch import nn
 
-from eventflow.processing import DataProcessor, get_categorical_column_names
+from eventflow.processing import (
+    DataProcessor,
+    add_history_features,
+    get_categorical_column_names,
+)
 from eventflow.utils import IS_GPU_AVAILABLE, SEED
 
 # Categorical per-event context fields (always present, never missing). The
@@ -154,8 +158,7 @@ class CatBoostNextEvent(NextEventModel):
     subsystem identities (``*_lag_0`` is the current event; a lag with no
     history yet is ``START``) — a learned, feature-rich version of the
     previous-event baseline, and the first rung of the feature ladder: every
-    added feature group becomes an ablation. Sensor columns are deliberately
-    absent for now (the next dataset-expansion step).
+    added feature group becomes an ablation.
 
     ``MultiClass`` loss *is* multiclass Log Loss, matching the project metric,
     and CatBoost handles NaN and native categorical splits, so the snapshot
@@ -176,6 +179,12 @@ class CatBoostNextEvent(NextEventModel):
         ``EVENT_CONTEXT_COLUMNS``. The default (False) uses every column
         except ``sequence_id`` — sensors, timestamp, event_index — whose
         missing values CatBoost handles natively.
+    feature_groups:
+        History feature groups from
+        :func:`eventflow.processing.add_history_features` to add to the
+        snapshot (``HISTORY_FEATURE_GROUPS`` = all of them; default none).
+    window_sizes:
+        Window lengths (in events) for the windowed groups.
     """
 
     def __init__(
@@ -183,11 +192,15 @@ class CatBoostNextEvent(NextEventModel):
         n_lags: int = 5,
         min_position: int = 50,
         context_only: bool = False,
+        feature_groups: tuple[str, ...] = (),
+        window_sizes: tuple[int, ...] = (10, 20, 50),
         **params,
     ):
         self.n_lags = n_lags
         self.min_position = min_position
         self.context_only = context_only
+        self.feature_groups = tuple(feature_groups)
+        self.window_sizes = tuple(window_sizes)
         self.params: dict = {
             "loss_function": "MultiClass",
             "eval_metric": "MultiClass",
@@ -205,6 +218,15 @@ class CatBoostNextEvent(NextEventModel):
         self.model: CatBoostClassifier | None = None
 
     def _build_features(self, histories: pd.DataFrame) -> pd.DataFrame:
+        # History summaries first (causal, so order-independent); the class
+        # vocabulary stays pinned to the fitted classes at predict time.
+        if self.feature_groups:
+            histories = add_history_features(
+                histories,
+                groups=self.feature_groups,
+                window_sizes=self.window_sizes,
+                classes=getattr(self, "classes_", None),
+            )
         sdf, order = _sorted_copy(histories)
         grouped = sdf.groupby("sequence_id", sort=False)
         if self.context_only:
@@ -235,8 +257,9 @@ class CatBoostNextEvent(NextEventModel):
         return self._build_features(histories), y, keep
 
     def fit(self, histories, eval_histories=None):
+        # Pinned first: per-class history features are built for these classes.
+        self.classes_ = sorted(next_event_type(histories).dropna().unique().tolist())
         features, y, keep = self._labeled_transitions(histories)
-        self.classes_ = sorted(y.dropna().unique().tolist())
         pool = Pool(
             features[keep],
             label=y[keep].astype(str).to_numpy(),
@@ -303,6 +326,38 @@ class CatBoostNextEvent(NextEventModel):
 
 
 # --- deep models ---
+
+
+def _embedding_processor(**overrides) -> DataProcessor:
+    """Preprocessing that feeds ``nn.Embedding`` + standardized numerics: ordinal
+    category codes, median-imputed and z-scored numerics (fitted on train only)."""
+    return DataProcessor(
+        numerical_imputer="simple",
+        scaler="standard",
+        categorical_imputer="constant",
+        categorical_encoder="ordinal",
+        **overrides,
+    )
+
+
+def _encode(processor: DataProcessor, frame: pd.DataFrame) -> tuple:
+    """Frame -> (embedding codes, numeric matrix) via a fitted processor.
+
+    Ordinal codes shift by +1 and clip at 0, so 0 means unseen/missing and
+    1..k are known categories — the ``nn.Embedding`` convention. The numeric
+    matrix holds the scaled columns followed by the missing indicators.
+    """
+    encoded = processor.transform(frame)
+    codes = np.clip(
+        encoded[processor.categorical_columns_].to_numpy(dtype=np.float64) + 1.0,
+        0.0,
+        None,
+    ).astype(np.int64)
+    indicators = [f"is_{column}_missing" for column in processor.missing_columns_]
+    numeric = encoded[processor.numeric_columns_ + indicators].to_numpy(
+        dtype=np.float32
+    )
+    return torch.from_numpy(codes), torch.from_numpy(numeric)
 
 
 def _fit_torch(
@@ -412,6 +467,8 @@ class MLPNextEvent(NextEventModel):
         n_lags: int = 5,
         min_position: int = 50,
         context_only: bool = False,
+        feature_groups: tuple[str, ...] = (),
+        window_sizes: tuple[int, ...] = (10, 20, 50),
         hidden: tuple[int, ...] = (256, 128),
         dropout: float = 0.2,
         epochs: int = 30,
@@ -424,9 +481,13 @@ class MLPNextEvent(NextEventModel):
         self.n_lags = n_lags
         self.min_position = min_position
         self.context_only = context_only
+        self.feature_groups = tuple(feature_groups)
+        self.window_sizes = tuple(window_sizes)
         self.params: dict = {
             "n_lags": n_lags,
             "context_only": context_only,
+            "feature_groups": list(self.feature_groups),
+            "window_sizes": list(self.window_sizes),
             "hidden": list(hidden),
             "dropout": dropout,
             "epochs": epochs,
@@ -440,11 +501,16 @@ class MLPNextEvent(NextEventModel):
 
     def _snapshot(self, histories: pd.DataFrame) -> pd.DataFrame:
         """The CatBoost lag snapshot (shared representation, see that class)."""
-        return CatBoostNextEvent(
+        builder = CatBoostNextEvent(
             n_lags=self.n_lags,
             min_position=self.min_position,
             context_only=self.context_only,
-        )._build_features(histories)
+            feature_groups=self.feature_groups,
+            window_sizes=self.window_sizes,
+        )
+        if hasattr(self, "classes_"):  # pin per-class columns after fitting
+            builder.classes_ = self.classes_
+        return builder._build_features(histories)
 
     def fit(self, histories, eval_histories=None):
         y = next_event_type(histories)
@@ -455,16 +521,8 @@ class MLPNextEvent(NextEventModel):
         ).to_numpy()
 
         snapshot = self._snapshot(histories)[keep]
-        # Embedding-ready encoding via the shared DataProcessor: ordinal codes
-        # for categoricals, median-imputed + z-scored numerics — fitted on the
-        # training rows only.
-        self.processor_ = DataProcessor(
-            numerical_imputer="simple",
-            scaler="standard",
-            categorical_imputer="constant",
-            categorical_encoder="ordinal",
-        ).fit(snapshot)
-        x_cat, x_num = self._encode(snapshot)
+        self.processor_ = _embedding_processor().fit(snapshot)  # training rows only
+        x_cat, x_num = _encode(self.processor_, snapshot)
         target = torch.from_numpy(y[keep].map(class_to_index).to_numpy(dtype=np.int64))
         holdout_batches = []
         if eval_histories is not None:
@@ -473,7 +531,9 @@ class MLPNextEvent(NextEventModel):
                 y_eval.notna()
                 & (eval_histories["event_index"].to_numpy() >= self.min_position)
             ).to_numpy()
-            eval_cat, eval_num = self._encode(self._snapshot(eval_histories)[keep_eval])
+            eval_cat, eval_num = _encode(
+                self.processor_, self._snapshot(eval_histories)[keep_eval]
+            )
             eval_target = torch.from_numpy(
                 y_eval[keep_eval].map(class_to_index).to_numpy(dtype=np.int64)
             )
@@ -519,26 +579,10 @@ class MLPNextEvent(NextEventModel):
         self.network = network
         return self
 
-    def _encode(self, frame: pd.DataFrame) -> tuple:
-        """Frame -> (embedding codes, numeric matrix) via the fitted processor.
-
-        Ordinal codes shift by +1 and clip at 0, so 0 means unseen/missing
-        and 1..k are known categories — the ``nn.Embedding`` convention.
-        """
-        encoded = self.processor_.transform(frame)
-        codes = np.clip(
-            encoded[self.processor_.categorical_columns_].to_numpy(dtype=np.float64)
-            + 1.0,
-            0.0,
-            None,
-        ).astype(np.int64)
-        numeric = encoded[self.processor_.numeric_columns_].to_numpy(dtype=np.float32)
-        return torch.from_numpy(codes), torch.from_numpy(numeric)
-
     def predict_proba(self, histories: pd.DataFrame) -> pd.DataFrame:
         if self.network is None:
             raise RuntimeError("Model is not fitted.")
-        x_cat, x_num = self._encode(self._snapshot(histories))
+        x_cat, x_num = _encode(self.processor_, self._snapshot(histories))
         self.network.eval()
         with torch.no_grad():
             logits = self.network(x_cat, x_num)
@@ -546,11 +590,249 @@ class MLPNextEvent(NextEventModel):
         return pd.DataFrame(proba, columns=self.classes_, index=histories.index)
 
 
+# --- recurrent model ---
+
+IGNORE_INDEX = -100  # target code at steps that carry no loss
+
+
+class _GRUNet(nn.Module):
+    """Embeddings + numerics -> projection -> GRU -> class logits at every step."""
+
+    def __init__(self, cat_sizes, n_num, n_classes, emb_dim, hidden, layers, dropout):
+        super().__init__()
+        self.embeddings = nn.ModuleList(
+            nn.Embedding(size, emb_dim, padding_idx=0) for size in cat_sizes
+        )
+        self.project = nn.Sequential(
+            nn.Linear(emb_dim * len(cat_sizes) + n_num, hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        self.gru = nn.GRU(
+            hidden,
+            hidden,
+            layers,
+            batch_first=True,
+            dropout=dropout if layers > 1 else 0.0,
+        )
+        self.head = nn.Linear(hidden, n_classes)
+
+    def forward(self, codes, nums, lengths):
+        embedded = torch.cat(
+            [emb(codes[..., j]) for j, emb in enumerate(self.embeddings)] + [nums],
+            dim=-1,
+        )
+        packed = nn.utils.rnn.pack_padded_sequence(
+            self.project(embedded),
+            lengths.cpu(),  # pack_padded_sequence insists on CPU lengths
+            batch_first=True,
+            enforce_sorted=False,
+        )
+        out, _ = self.gru(packed)
+        out, _ = nn.utils.rnn.pad_packed_sequence(
+            out, batch_first=True, total_length=codes.shape[1]
+        )
+        return self.head(out)
+
+    def loss(self, inputs, target):
+        logits = self.forward(*inputs)
+        return nn.functional.cross_entropy(
+            logits.flatten(0, 1), target.flatten(), ignore_index=IGNORE_INDEX
+        )
+
+
+def _sequence_batches(codes, nums, lengths, target, batch_size):
+    """Padded batches over sequences stored row after row in ``codes`` / ``nums``
+    (an all-zero padding row appended). Yields ``(index, inputs, target)``:
+    ``index[b, t]`` is the flat row of step ``t`` of sequence ``b`` — the
+    padding row past its end — and ``inputs`` is the gathered
+    ``(codes, nums, lengths)`` of the batch.
+    """
+    offsets = np.r_[0, np.cumsum(lengths)[:-1]]
+    for start in range(0, len(lengths), batch_size):
+        seqs = slice(start, start + batch_size)
+        steps = np.arange(int(lengths[seqs].max()))
+        index = torch.from_numpy(offsets[seqs][:, None] + steps[None, :])
+        index[steps[None, :] >= lengths[seqs][:, None]] = len(codes) - 1
+        inputs = (codes[index], nums[index], torch.from_numpy(lengths[seqs]))
+        yield index, inputs, None if target is None else target[index]
+
+
+class GRUNextEvent(NextEventModel):
+    """GRU over the event sequence: one causal pass per sequence.
+
+    Step ``t`` reads the event's categorical fields (embedded), the log time
+    gap, its sensor readings and the selected history feature groups
+    (:func:`eventflow.processing.add_history_features`), standardized on the
+    training rows. The recurrent state replaces the snapshot models'
+    ``n_lags`` window with the whole history, so ``n_lags`` does not apply
+    here. The loss is taken at every transition with ``event_index >=
+    min_position``; ``predict_proba`` returns one probability row per event row.
+    """
+
+    # subsystem is a function of event_type (EDA), so it is left out.
+    CATEGORICALS = (
+        "event_type",
+        "severity",
+        "shift_code",
+        "operator_group",
+        "device_family",
+        "firmware_channel",
+    )
+
+    def __init__(
+        self,
+        hidden: int = 128,
+        layers: int = 2,
+        emb_dim: int = 16,
+        dropout: float = 0.2,
+        min_position: int = 50,
+        feature_groups: tuple[str, ...] = (),
+        window_sizes: tuple[int, ...] = (10, 20, 50),
+        epochs: int = 40,
+        patience: int = 5,
+        batch_size: int = 64,
+        lr: float = 1e-3,
+        weight_decay: float = 1e-4,
+        **params,
+    ):
+        self.hidden, self.layers, self.emb_dim, self.dropout = (
+            hidden,
+            layers,
+            emb_dim,
+            dropout,
+        )
+        self.min_position = min_position
+        self.feature_groups, self.window_sizes = (
+            tuple(feature_groups),
+            tuple(window_sizes),
+        )
+        self.epochs, self.patience, self.batch_size = epochs, patience, batch_size
+        self.lr, self.weight_decay = lr, weight_decay
+        self.params: dict = {
+            "hidden": hidden,
+            "layers": layers,
+            "emb_dim": emb_dim,
+            "dropout": dropout,
+            "min_position": min_position,
+            "feature_groups": list(self.feature_groups),
+            "window_sizes": list(self.window_sizes),
+            "epochs": epochs,
+            "patience": patience,
+            "batch_size": batch_size,
+            "lr": lr,
+        } | params
+        self.network: _GRUNet | None = None
+
+    def _frame(self, histories):
+        """Per-event inputs sorted by (sequence, event), plus the sort order:
+        categorical fields, ``log_gap``, sensors and the history features.
+        ``sequence_id`` / ``event_index`` stay for the sequence layout and the
+        loss mask; ``timestamp`` and ``subsystem`` are not inputs."""
+        frame = add_history_features(
+            histories,
+            groups=self.feature_groups,
+            window_sizes=self.window_sizes,
+            classes=getattr(
+                self, "classes_", None
+            ),  # pin per-class columns once fitted
+        )
+        frame, order = _sorted_copy(frame)
+        gap = frame.groupby("sequence_id", sort=False)["timestamp"].diff()
+        frame = frame.drop(columns=["timestamp", "subsystem"], errors="ignore")
+        frame["log_gap"] = np.log1p(gap.fillna(0.0).clip(lower=0.0))  # 0: first event
+        for column in self.CATEGORICALS:
+            frame[column] = frame[column].astype("string")  # severity/shift_code: int64
+        return frame, order
+
+    def _sequences(self, frame, targets=None):
+        """``(codes, nums, lengths, target)``: one row per event, sequences back
+        to back, plus an all-zero padding row. ``target`` is the next-event
+        class code per step, ``IGNORE_INDEX`` where there is no loss."""
+        inputs = frame.drop(columns=["sequence_id", "event_index"])
+        codes, nums = _encode(self.processor_, inputs)
+        codes = torch.cat([codes, codes.new_zeros(1, codes.shape[1])])
+        nums = torch.cat([nums, nums.new_zeros(1, nums.shape[1])])
+        lengths = frame.groupby("sequence_id", sort=False).size().to_numpy()
+        target = None
+        if targets is not None:
+            target = targets.map({cls: i for i, cls in enumerate(self.classes_)})
+            target = target.fillna(IGNORE_INDEX).to_numpy(dtype=np.int64)
+            target[frame["event_index"].to_numpy() < self.min_position] = IGNORE_INDEX
+            target = torch.from_numpy(np.r_[target, IGNORE_INDEX])
+        return codes, nums, lengths, target
+
+    def _training_batches(self, frame) -> list:
+        codes, nums, lengths, target = self._sequences(frame, next_event_type(frame))
+        return [
+            (inputs, batch_target)
+            for _, inputs, batch_target in _sequence_batches(
+                codes, nums, lengths, target, self.batch_size
+            )
+        ]
+
+    def fit(self, histories, eval_histories=None):
+        self.classes_ = sorted(next_event_type(histories).dropna().unique().tolist())
+        frame, _ = self._frame(histories)
+        # Standardization from the training rows only; missing numerics get a flag.
+        self.processor_ = _embedding_processor(add_missing_indicators=True).fit(
+            frame.drop(columns=["sequence_id", "event_index"])
+        )
+        train = self._training_batches(frame)
+        holdout = train[:1]  # keeps early stopping functional without eval data
+        if eval_histories is not None:
+            holdout = self._training_batches(self._frame(eval_histories)[0])
+
+        categories = self.processor_.categorical_encoder_.categories_
+        network = _GRUNet(
+            [len(values) + 1 for values in categories],
+            len(self.processor_.numeric_columns_)
+            + len(self.processor_.missing_columns_),
+            len(self.classes_),
+            self.emb_dim,
+            self.hidden,
+            self.layers,
+            self.dropout,
+        )
+        logger = getattr(self, "logger", None)
+        self.history_ = _fit_torch(
+            network,
+            train,
+            holdout,
+            epochs=self.epochs,
+            patience=self.patience,
+            lr=self.lr,
+            weight_decay=self.weight_decay,
+            logger=logger,
+        )
+        self.history_live_ = logger is not None
+        self.network = network
+        return self
+
+    def predict_proba(self, histories: pd.DataFrame) -> pd.DataFrame:
+        if self.network is None:
+            raise RuntimeError("Model is not fitted.")
+        frame, order = self._frame(histories)
+        codes, nums, lengths, _ = self._sequences(frame)
+        proba = torch.zeros(len(codes), len(self.classes_))
+        self.network.eval()
+        with torch.no_grad():
+            for index, inputs, _ in _sequence_batches(
+                codes, nums, lengths, None, self.batch_size
+            ):
+                # Padded steps land on the padding row, which is never read.
+                proba[index] = torch.softmax(self.network(*inputs), dim=-1)
+        rows = np.empty((len(histories), len(self.classes_)))
+        rows[order] = proba[:-1].numpy()  # (sequence, event) order -> input rows
+        return pd.DataFrame(rows, columns=self.classes_, index=histories.index)
+
+
 MODEL_REGISTRY: dict[str, type[NextEventModel]] = {
     "marginal": MarginalModel,
     "previous_event": PreviousEventModel,
     "catboost": CatBoostNextEvent,
     "mlp": MLPNextEvent,
+    "gru": GRUNextEvent,
 }
 
 

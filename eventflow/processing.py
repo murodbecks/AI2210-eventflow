@@ -41,6 +41,14 @@ def get_categorical_column_names(df: pd.DataFrame) -> list[str]:
     ]
 
 
+# Redundant probe pairs measuring the same quantity: their disagreement is a
+# fault signal.
+PROBE_PAIRS: dict[str, tuple[str, str]] = {
+    "temperature_probe_gap": ("temperature_reading", "temp_probe_b"),
+    "vibration_probe_gap": ("vibration_reading", "vibration_probe_b"),
+}
+
+
 def add_expert_features(df: pd.DataFrame) -> pd.DataFrame:
     """Add past-only features, sorting histories and restoring the input row order.
 
@@ -68,15 +76,165 @@ def add_expert_features(df: pd.DataFrame) -> pd.DataFrame:
         if "subsystem" in result.columns:
             result["previous_subsystem"] = groups["subsystem"].shift()
 
-    probe_pairs = {
-        "temperature_probe_gap": ("temperature_reading", "temp_probe_b"),
-        "vibration_probe_gap": ("vibration_reading", "vibration_probe_b"),
-    }
-    for feature, (primary, probe) in probe_pairs.items():
+    for feature, (primary, probe) in PROBE_PAIRS.items():
         if {primary, probe}.issubset(result.columns):
             result[feature] = (result[primary] - result[probe]).abs()
 
     return result if order is None else result.iloc[np.argsort(order)]
+
+
+# Sensor measurement columns (the real data has all 16; tests use a subset).
+SENSOR_COLUMNS: tuple[str, ...] = (
+    "load_reading",
+    "temperature_reading",
+    "temp_probe_b",
+    "vibration_reading",
+    "vibration_probe_b",
+    "pressure_reading",
+    "power_draw",
+    "coolant_flow",
+    "control_signal",
+    "ambient_index",
+    "efficiency_estimate",
+    "acoustic_level",
+    "telemetry_ch_1",
+    "telemetry_ch_2",
+    "telemetry_ch_3",
+    "telemetry_ch_4",
+)
+
+# History feature groups (see :func:`add_history_features`); each one is an
+# ablation unit that models select by name.
+HISTORY_FEATURE_GROUPS: tuple[str, ...] = (
+    "window_shares",
+    "streaks",
+    "time_since",
+    "rows_since",
+    "gaps",
+    "expanding",
+    "sensors",
+)
+
+
+def _rolling(values, events: pd.DataFrame, window: int, stat: str):
+    """Trailing per-sequence rolling statistic over the last ``window`` rows
+    (``events`` sorted, clean index; ``values`` aligned with it)."""
+    rolled = values.groupby(events["sequence_id"], sort=False).rolling(
+        window, min_periods=1
+    )
+    return getattr(rolled, stat)().reset_index(level=0, drop=True)
+
+
+def add_history_features(
+    df: pd.DataFrame,
+    *,
+    groups: tuple[str, ...] | list[str] = HISTORY_FEATURE_GROUPS,
+    window_sizes: tuple[int, ...] = (10, 20, 50),
+    classes: list[str] | None = None,
+) -> pd.DataFrame:
+    """Add causal summaries of the recent history, one row per event.
+
+    Row ``t`` uses events ``0..t`` of its own sequence only, so this is safe
+    before splitting. Groups (``W`` = a window size, ``{c}`` = an event class):
+
+    - ``window_shares``: ``share_{c}_w{W}``, fraction of the last ``W`` events
+    - ``streaks``: ``event_streak_len``, length of the current run
+    - ``time_since``: ``time_since_{c}``, time since ``c`` last occurred before now
+    - ``rows_since``: ``rows_since_{c}``, events since ``c`` last occurred before now
+    - ``gaps``: ``dt_last``, ``log_dt_last``, ``dt_mean_w{W}``, ``dt_max_w{W}``,
+      ``time_since_start``
+    - ``expanding``: ``position``, ``log_position``, ``exp_share_{c}`` (all-time share)
+    - ``sensors``: ``*_probe_gap``, ``{sensor}_mean_w{W}`` over the available
+      readings, ``n_real_w{W}`` (rows of the window that carried a reading)
+
+    ``classes`` pins the per-class columns (pass the training classes at
+    predict time); ``None`` derives them from ``df``.
+    """
+    unknown = set(groups) - set(HISTORY_FEATURE_GROUPS)
+    if unknown:
+        raise ValueError(f"Unknown history feature groups: {sorted(unknown)}")
+    result = df.copy()
+    if not groups or not {"sequence_id", "event_type"} <= set(result.columns):
+        return result
+
+    order = np.lexsort(
+        (result["event_index"].to_numpy(), result["sequence_id"].to_numpy())
+    )
+    events = result.iloc[order].reset_index(drop=True)
+    event = events["event_type"]
+    position = event.groupby(events["sequence_id"], sort=False).cumcount() + 1
+
+    def per_sequence(values):
+        return values.groupby(events["sequence_id"], sort=False)
+
+    classes = classes or sorted(event.dropna().unique().tolist())
+    is_class = pd.DataFrame(
+        {cls: event.eq(cls).to_numpy(dtype=float) for cls in classes}
+    )
+    count_so_far = per_sequence(is_class).cumsum()
+    out: dict[str, pd.Series | np.ndarray] = {}
+
+    if "window_shares" in groups:
+        for window in window_sizes:
+            # Shift the running count (not the 0/1 flag) back by `window` rows.
+            count_before = per_sequence(count_so_far).shift(window).fillna(0.0)
+            in_window = count_so_far - count_before
+            seen = np.minimum(position, window).astype(float)
+            for cls in classes:
+                out[f"share_{cls}_w{window}"] = in_window[cls] / seen
+
+    if "streaks" in groups:
+        starts_run = event.ne(event.shift()) | position.eq(1)
+        run_id = per_sequence(starts_run).cumsum()
+        out["event_streak_len"] = (
+            events.groupby([events["sequence_id"], run_id], sort=False).cumcount() + 1
+        )
+
+    now = events["timestamp"]
+    if "time_since" in groups:
+        for cls in classes:
+            seen_at = per_sequence(now.where(event.eq(cls))).ffill()
+            last_before_now = per_sequence(seen_at).shift(1)
+            out[f"time_since_{cls}"] = now - last_before_now
+
+    if "rows_since" in groups:
+        for cls in classes:
+            seen_position = per_sequence(position.where(event.eq(cls))).ffill()
+            out[f"rows_since_{cls}"] = position - seen_position
+
+    if "gaps" in groups:
+        dt = per_sequence(now).diff()
+        out["dt_last"] = dt
+        out["log_dt_last"] = np.log1p(dt.clip(lower=0))
+        for window in window_sizes:
+            out[f"dt_mean_w{window}"] = _rolling(dt, events, window, "mean")
+            out[f"dt_max_w{window}"] = _rolling(dt, events, window, "max")
+        out["time_since_start"] = now - per_sequence(now).transform("first")
+
+    if "expanding" in groups:
+        out["position"] = position.astype(float)
+        out["log_position"] = np.log1p(position)
+        for cls in classes:
+            out[f"exp_share_{cls}"] = count_so_far[cls] / position
+
+    if "sensors" in groups:
+        sensors = [column for column in SENSOR_COLUMNS if column in events]
+        if not sensors:
+            raise ValueError("sensors group requested but no sensor columns present")
+        for name, (primary, probe) in PROBE_PAIRS.items():
+            if {primary, probe} <= set(sensors):
+                out[name] = (events[primary] - events[probe]).abs()
+        has_reading = events[sensors].notna().any(axis=1).astype(float)
+        for window in window_sizes:
+            means = _rolling(events[sensors].astype(float), events, window, "mean")
+            for column in sensors:
+                out[f"{column}_mean_w{window}"] = means[column]
+            out[f"n_real_w{window}"] = _rolling(has_reading, events, window, "sum")
+
+    features = pd.DataFrame(out).iloc[np.argsort(order)].reset_index(drop=True)
+    # One positional 2-D assignment: index-agnostic (duplicate labels ok).
+    result[features.columns.tolist()] = features.to_numpy()
+    return result
 
 
 def _normalize_missing_values(df: pd.DataFrame) -> pd.DataFrame:

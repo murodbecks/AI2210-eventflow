@@ -10,7 +10,7 @@ from eventflow.utils import load_env
 
 class TestMakeModel:
     def test_registry_names(self):
-        for name in ("catboost", "marginal", "previous_event"):
+        for name in ("catboost", "mlp", "gru", "marginal", "previous_event"):
             model = make_model(name)
             assert hasattr(model, "fit")
 

@@ -15,12 +15,12 @@ Use it programmatically (:func:`run`) or from the CLI::
     uv run python -m eventflow.main --model catboost \
         --params '{"n_lags": 8}' --name catboost_lag8
 
-The default mode writes ``results/<name>.json`` (the experiment log grows one
-reviewed file at a time). ``--test`` switches to the final protocol: prepare
-the training and testing frames, fit on all training sequences, predict the
-test prefixes (``results/predictions/<name>.csv``) and — only with the
-explicit ``--score-test`` — read the test labels and print the final Log
-Loss.
+The default mode is a validation experiment tracked to wandb (the experiment
+log: metrics, curves, and the full configuration under ``params`` /
+``framing``). ``--test`` switches to the final protocol: prepare the training
+and testing frames, fit on all training sequences, predict the test prefixes
+(``results/predictions/<name>.csv``) and — only with the explicit
+``--score-test`` — read the test labels and print the final Log Loss.
 """
 
 from __future__ import annotations
@@ -59,8 +59,16 @@ from eventflow.utils import (
     set_seed,
 )
 
-RESULTS_DIR = Path("results")
 PREDICTIONS_DIR = Path("results/predictions")
+# Model attributes that define the framing; logged next to the model params so
+# a run's inputs (lags, position cutoff, feature groups, windows) are on record.
+FRAMING_ATTRIBUTES = (
+    "n_lags",
+    "min_position",
+    "context_only",
+    "feature_groups",
+    "window_sizes",
+)
 
 
 # --- data loading ---
@@ -188,25 +196,17 @@ def run_test(
     return predict_next_proba(model, test)
 
 
-# --- results ---
-def _summary(name: str, result: dict, minutes: float) -> dict:
-    """JSON-serialisable view of one run (the experiment log record)."""
-
-    def view(metrics: dict) -> dict:
-        return {k: round(v, 4) for k, v in metrics.items() if k != "per_class_cost"}
-
+# --- tracking ---
+def framing(model: NextEventModel) -> dict:
+    """The model's framing knobs that its ``params`` does not already record."""
+    recorded = getattr(model, "params", {})
     return {
-        "name": name,
-        "minutes": round(minutes, 1),
-        "metrics": view(result["metrics"]),
-        "baselines": {k: view(v) for k, v in result["baselines"].items()},
-        "per_class_cost": {
-            k: round(v, 3) for k, v in result["metrics"]["per_class_cost"].items()
-        },
+        key: getattr(model, key)
+        for key in FRAMING_ATTRIBUTES
+        if hasattr(model, key) and key not in recorded
     }
 
 
-# --- tracking ---
 def tracker_start(name: str, config: dict):
     """Start a wandb run; degrade to no-op (warn once) when unavailable."""
     load_env()
@@ -316,9 +316,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--name",
         default=None,
-        help="run name (wandb + results/<name>.json); defaults to the model "
-        "name. Name runs by what varies: catboost-lag10, catboost-time, "
-        "gru-d128. Refused if the results file already exists.",
+        help="run name (the wandb run); defaults to the model name. Name runs "
+        "by what varies: catboost-lag10, catboost-time, gru-d128.",
     )
     parser.add_argument("--params", default="{}", help="JSON dict of model kwargs")
     parser.add_argument("--n-val-sequences", type=int, default=500)
@@ -345,11 +344,6 @@ def main(argv: list[str] | None = None) -> None:
 
     model = make_model(args.model, **json.loads(args.params))
     name = args.name or args.model
-    if not args.test and (RESULTS_DIR / f"{name}.json").exists():
-        raise SystemExit(
-            f"results/{name}.json already exists — pick a new --name "
-            "(runs are the experiment log; don't overwrite them)."
-        )
 
     if args.test:
         if args.subsample is not None:
@@ -359,6 +353,7 @@ def main(argv: list[str] | None = None) -> None:
             "protocol": "test",
             "model": args.model,
             "params": getattr(model, "params", {}),
+            "framing": framing(model),
             "seed": args.seed,
         }
         tracker = None if args.no_track else tracker_start(test_name, config)
@@ -404,7 +399,7 @@ def main(argv: list[str] | None = None) -> None:
         "protocol": "val",
         "model": args.model,
         "params": getattr(model, "params", {}),
-        "context_only": getattr(model, "context_only", False),
+        "framing": framing(model),
         "seed": args.seed,
         "n_val_sequences": args.n_val_sequences,
         "subsample": args.subsample,
@@ -419,14 +414,16 @@ def main(argv: list[str] | None = None) -> None:
     t0 = time.time()
     result = run(model, df=df, n_val_sequences=args.n_val_sequences, seed=args.seed)
     model.logger = None  # detach the sink; the fitted model stays tracker-free
-    summary = _summary(name, result, (time.time() - t0) / 60)
 
-    RESULTS_DIR.mkdir(exist_ok=True)
-    out = RESULTS_DIR / f"{name}.json"
-    out.write_text(json.dumps(summary, indent=2))
-    print(json.dumps(summary["metrics"], indent=2))
-    print(json.dumps(summary["baselines"]["previous_event"], indent=2))
-    print(f"\nwritten to {out}")
+    metrics = {
+        key: round(value, 4)
+        for key, value in result["metrics"].items()
+        if key != "per_class_cost"
+    }
+    print(f"{name} ({(time.time() - t0) / 60:.1f} min): {json.dumps(metrics)}")
+    print(
+        f"previous-event baseline: {result['baselines']['previous_event']['log_loss']:.4f}"
+    )
 
     if not getattr(model, "history_live_", False):
         # replay curves for models that do not stream them live (CatBoost)

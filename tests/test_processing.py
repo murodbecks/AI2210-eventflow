@@ -4,8 +4,10 @@ import pytest
 from sklearn.exceptions import NotFittedError
 
 from eventflow.processing import (
+    HISTORY_FEATURE_GROUPS,
     DataProcessor,
     add_expert_features,
+    add_history_features,
     get_categorical_column_names,
     get_numeric_column_names,
 )
@@ -77,6 +79,129 @@ def test_expert_features_are_optional_and_handle_missing_columns():
     assert add_expert_features(df).equals(df)
     processor = DataProcessor(features="expert")
     assert list(processor.fit_transform(df).columns) == ["value"]
+
+
+def _history_df() -> pd.DataFrame:
+    """Two shuffled sequences: A A B A (gaps 1, 2, 3) and B C (gap 4)."""
+    return pd.DataFrame(
+        {
+            "sequence_id": ["S0", "S0", "S1", "S0", "S0", "S1"],
+            "event_index": [0, 1, 0, 2, 3, 1],
+            "timestamp": [0.0, 1.0, 10.0, 3.0, 6.0, 14.0],
+            "event_type": ["A", "A", "B", "B", "A", "C"],
+            "load_reading": [np.nan, 1.0, 2.0, 3.0, 5.0, 4.0],
+        }
+    )
+
+
+class TestAddHistoryFeatures:
+    def test_hand_computed_values(self):
+        result = add_history_features(
+            _history_df(),
+            groups=("window_shares", "streaks", "rows_since"),
+            window_sizes=(2,),
+        )
+        s0 = result[result["sequence_id"] == "S0"]
+        # S0 = A A B A: shares of A over the last 2 events.
+        assert np.allclose(s0["share_A_w2"], [1.0, 1.0, 0.5, 0.5])
+        assert np.allclose(s0["share_B_w2"], [0.0, 0.0, 0.5, 0.5])
+        assert np.allclose(s0["share_C_w2"], [0.0, 0.0, 0.0, 0.0])
+        assert s0["event_streak_len"].tolist() == [1, 2, 1, 1]
+        assert np.allclose(s0["rows_since_A"], [0.0, 0.0, 1.0, 0.0])
+        assert s0["rows_since_B"].isna().tolist() == [True, True, False, False]
+        assert np.allclose(s0["rows_since_B"].iloc[2:], [0.0, 1.0])
+
+    def test_time_and_expanding_groups(self):
+        result = add_history_features(
+            _history_df(),
+            groups=("time_since", "gaps", "expanding"),
+            window_sizes=(3,),
+        )
+        s0 = result[result["sequence_id"] == "S0"]
+        # time since the *previous* A (current row excluded): NaN, 1, 2, 5
+        assert s0["time_since_A"].isna().tolist() == [True, False, False, False]
+        assert np.allclose(s0["time_since_A"].iloc[1:], [1.0, 2.0, 5.0])
+        assert np.allclose(s0["dt_last"].fillna(0), [0.0, 1.0, 2.0, 3.0])
+        assert np.allclose(s0["log_dt_last"].fillna(0), np.log1p([0.0, 1.0, 2.0, 3.0]))
+        assert np.allclose(s0["dt_mean_w3"].fillna(0), [0.0, 1.0, 1.5, 2.0])
+        assert np.allclose(s0["time_since_start"], [0.0, 1.0, 3.0, 6.0])
+        assert s0["position"].tolist() == [1.0, 2.0, 3.0, 4.0]
+        assert np.allclose(s0["exp_share_A"], [1.0, 1.0, 2 / 3, 0.75])
+
+    def test_sensor_group_uses_available_readings(self):
+        result = add_history_features(
+            _history_df(), groups=("sensors",), window_sizes=(2,)
+        )
+        s0 = result[result["sequence_id"] == "S0"]
+        # mean over *available* readings: an all-NaN window stays NaN
+        assert np.allclose(
+            s0["load_reading_mean_w2"], [np.nan, 1.0, 2.0, 4.0], equal_nan=True
+        )
+        assert np.allclose(s0["n_real_w2"], [0.0, 1.0, 2.0, 2.0])
+        assert "temperature_probe_gap" not in result  # probes absent -> no gap
+
+    def test_row_order_and_index_preserved_and_causal(self):
+        df = _history_df()  # already shuffled
+        original = df.copy(deep=True)
+        groups = (
+            "window_shares",
+            "streaks",
+            "time_since",
+            "rows_since",
+            "gaps",
+            "expanding",
+            "sensors",
+        )
+        before = add_history_features(df, groups=groups)
+
+        assert before.index.equals(df.index)
+        assert before["sequence_id"].tolist() == df["sequence_id"].tolist()
+        pd.testing.assert_frame_equal(df, original)
+
+        # Mutate S0's future (event_index >= 2) and all of S1: rows 0-1 of S0
+        # must not move.
+        mutated = df.copy()
+        future = (mutated["sequence_id"] == "S0") & (mutated["event_index"] >= 2)
+        mutated.loc[future, "event_type"] = "Z"
+        mutated.loc[mutated["sequence_id"] == "S1", "event_type"] = "Z"
+        mutated.loc[mutated["sequence_id"] == "S1", "timestamp"] += 100.0
+        after = add_history_features(mutated, groups=groups, classes=["A", "B", "C"])
+        past = ((df["sequence_id"] == "S0") & (df["event_index"] < 2)).to_numpy()
+        pd.testing.assert_frame_equal(before[past], after[past])
+
+    def test_class_vocabulary_is_pinned(self):
+        df = _history_df()
+        pinned = add_history_features(
+            df, groups=("window_shares",), classes=["A", "B", "C", "NEVER"]
+        )
+        assert [c for c in pinned.columns if c.startswith("share_")] == [
+            "share_A_w10",
+            "share_B_w10",
+            "share_C_w10",
+            "share_NEVER_w10",
+            "share_A_w20",
+            "share_B_w20",
+            "share_C_w20",
+            "share_NEVER_w20",
+            "share_A_w50",
+            "share_B_w50",
+            "share_C_w50",
+            "share_NEVER_w50",
+        ]
+        assert (pinned["share_NEVER_w10"] == 0).all()
+
+    def test_group_selection(self):
+        df = _history_df()
+        assert add_history_features(df, groups=()).equals(df)
+        only_streaks = add_history_features(df, groups=("streaks",))
+        assert only_streaks.columns.tolist() == [*df.columns, "event_streak_len"]
+        assert list(HISTORY_FEATURE_GROUPS)  # the public registry
+        with pytest.raises(ValueError, match="Unknown history feature groups"):
+            add_history_features(df, groups=("nope",))
+
+    def test_frame_without_sequence_columns_is_untouched(self):
+        df = pd.DataFrame({"value": [1.0, 2.0]})
+        assert add_history_features(df).equals(df)
 
 
 @pytest.mark.parametrize("imputer", ["simple", "iterative", "knn"])

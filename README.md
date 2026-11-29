@@ -53,18 +53,23 @@ All models implement `fit(histories)` / `predict_proba(histories)` over raw even
 histories; `eventflow/evaluate.py` is the metrics library. Train from the CLI:
 
 ```bash
-uv run python -m eventflow.main --model catboost                      # fit + validation report -> results/catboost.json
+uv run python -m eventflow.main --model catboost                      # validation experiment, tracked to wandb
 uv run python -m eventflow.main --model marginal                      # baseline check (~2.64)
 uv run python -m eventflow.main --model catboost --test               # final: test predictions
 uv run python -m eventflow.main --model catboost --test --score-test  # + final test Log Loss
 ```
 
+**Feature groups** (`eventflow/processing.py`, `add_history_features`) are
+causal summaries of the recent history — `window_shares`, `streaks`,
+`time_since`, `rows_since`, `gaps`, `expanding`, `sensors` — selected per
+model with `feature_groups` (default: none). Each group is an ablation unit;
+the future-mutation tests in `tests/` guarantee causality.
+
 Model selection happens on validation only; the test labels are final
 evaluation, read only through `--score-test`. Runs are tracked to wandb
-(`eventflow-experimental`; skip with `--no-track`) and write
-`results/<name>.json` locally — `--name` decides both, and a name whose
-results file exists is refused, so name runs by what varies
-(`catboost-lag10`, `catboost-time`).
+(skip with `--no-track`) under
+the `--name` you pick — name runs by what varies (`catboost-lag10`,
+`gru-feat`).
 
 ## Team Members
 - Faiz Rizki Ramadhan

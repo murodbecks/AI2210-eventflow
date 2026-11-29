@@ -4,13 +4,17 @@ from typing import ClassVar
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from eventflow.modeling import (
     CatBoostNextEvent,
+    GRUNextEvent,
     MarginalModel,
+    MLPNextEvent,
     PreviousEventModel,
     next_event_type,
 )
+from eventflow.processing import HISTORY_FEATURE_GROUPS
 
 FAST_PARAMS = {"iterations": 15, "learning_rate": 0.3}
 
@@ -125,24 +129,82 @@ class TestCatBoostNextEvent:
     def test_causality_future_and_other_sequences(self, event_df):
         """Row t's prediction must not change when the future or neighbours do."""
         model = CatBoostNextEvent(min_position=0, **FAST_PARAMS).fit(event_df)
-        proba_before = model.predict_proba(event_df)
+        assert_predictions_are_causal(model, event_df)
 
-        # Append four genuine future rows to S0 (event_index past its end).
-        s0 = event_df[event_df["sequence_id"] == "S0"]
-        future = s0.tail(4).copy()
-        future["event_index"] = s0["event_index"].max() + 1 + np.arange(4)
-        future["event_type"] = "Z"
-        mutated = pd.concat([event_df, future], ignore_index=True)
-        mutated.loc[mutated["sequence_id"] == "S1", "event_type"] = "Z"
 
-        proba_after = model.predict_proba(mutated)
-        # S1's own rows legitimately changed; S0 (future appended) and the
-        # untouched S2 must be identical.
-        stable = event_df["sequence_id"].isin(["S0", "S2"]).to_numpy()
-        assert np.allclose(
-            proba_before[stable].to_numpy(),
-            proba_after.iloc[: len(event_df)][stable].to_numpy(),
+def assert_predictions_are_causal(model, event_df: pd.DataFrame) -> None:
+    """Appending a future / mutating another sequence never moves past rows."""
+    proba_before = model.predict_proba(event_df)
+
+    # Append four genuine future rows to S0 (event_index past its end).
+    s0 = event_df[event_df["sequence_id"] == "S0"]
+    future = s0.tail(4).copy()
+    future["event_index"] = s0["event_index"].max() + 1 + np.arange(4)
+    future["event_type"] = "Z"
+    future["timestamp"] = s0["timestamp"].max() + 1.0 + np.arange(4)
+    mutated = pd.concat([event_df, future], ignore_index=True)
+    mutated.loc[mutated["sequence_id"] == "S1", "event_type"] = "Z"
+    mutated.loc[mutated["sequence_id"] == "S1", "timestamp"] += 50.0
+    mutated.loc[mutated["sequence_id"] == "S1", "temperature_reading"] = 9.0
+
+    proba_after = model.predict_proba(mutated)
+    # S1's own rows legitimately changed; S0 (future appended) and the
+    # untouched S2 must be identical.
+    stable = event_df["sequence_id"].isin(["S0", "S2"]).to_numpy()
+    assert np.allclose(
+        proba_before[stable].to_numpy(),
+        proba_after.iloc[: len(event_df)][stable].to_numpy(),
+    )
+
+
+class TestHistoryFeatures:
+    """Feature groups flow through the shared snapshot (CatBoost and MLP)."""
+
+    GROUPS: ClassVar[dict] = {
+        "feature_groups": ("window_shares", "streaks"),
+        "window_sizes": (3,),
+    }
+
+    def test_snapshot_contains_selected_groups_only(self, event_df):
+        features = CatBoostNextEvent(min_position=0, **self.GROUPS)._build_features(
+            event_df
         )
+        assert {"share_A_w3", "share_C_w3", "event_streak_len"} <= set(features.columns)
+        assert "dt_last" not in features  # group not selected
+
+    def test_class_vocabulary_stays_pinned_after_fit(self, event_df):
+        model = CatBoostNextEvent(min_position=0, **self.GROUPS, **FAST_PARAMS).fit(
+            event_df
+        )
+        without_c = event_df[event_df["event_type"] != "C"]
+        # The same per-class columns are built at predict time, even when a
+        # class is absent from the frame being scored.
+        assert "share_C_w3" in model._build_features(without_c)
+        proba = model.predict_proba(without_c)
+        assert list(proba.columns) == model.classes_
+        assert np.allclose(proba.sum(axis=1), 1.0)
+
+    def test_catboost_causality_with_all_groups(self, event_df):
+        model = CatBoostNextEvent(
+            min_position=0, feature_groups=HISTORY_FEATURE_GROUPS, **FAST_PARAMS
+        ).fit(event_df)
+        assert_predictions_are_causal(model, event_df)
+
+    def test_mlp_consumes_history_features(self, event_df):
+        fast = {
+            "min_position": 0,
+            "hidden": (16,),
+            "epochs": 5,
+            "patience": 5,
+            "batch_size": 64,
+            "lr": 0.01,
+            "feature_groups": HISTORY_FEATURE_GROUPS,
+        }
+        model = MLPNextEvent(**fast).fit(event_df)
+        proba = model.predict_proba(event_df)
+        assert list(proba.columns) == model.classes_
+        assert np.allclose(proba.sum(axis=1), 1.0)
+        assert np.isfinite(proba.to_numpy()).all()
 
 
 class TestDeepModels:
@@ -190,3 +252,91 @@ class TestDeepModels:
         steps = [s for s, _ in received]
         assert len(train_events) >= len(holdout_events)  # batches outnumber epochs
         assert steps == sorted(steps)  # monotonically increasing
+
+
+def _mean_cost(model, df: pd.DataFrame) -> float:
+    """Mean -log p(true next event) over all transitions, via predict_proba."""
+    proba = model.predict_proba(df)
+    y = next_event_type(df)
+    keep = y.notna()
+    p = proba[keep].to_numpy()[
+        np.arange(keep.sum()), y[keep].map(model.classes_.index).to_numpy()
+    ]
+    return float(-np.log(np.clip(p, 1e-12, 1)).mean())
+
+
+class TestGRUNextEvent:
+    """The prediction path is tested as hard as the training path: an earlier
+    GRU trained to a 1.48 holdout loss and scored 30 on validation because
+    ``predict_proba`` handed rows back misaligned."""
+
+    FAST: ClassVar[dict] = {  # tiny CPU config
+        "hidden": 8,
+        "layers": 1,
+        "min_position": 0,
+        "epochs": 3,
+        "patience": 3,
+        "batch_size": 4,
+        "lr": 0.02,
+    }
+
+    def test_contract_and_row_order_invariance(self, event_df):
+        model = GRUNextEvent(**self.FAST).fit(event_df)
+        proba = model.predict_proba(event_df)
+        assert list(proba.columns) == model.classes_
+        assert proba.index.equals(event_df.index)
+        assert np.isfinite(proba.to_numpy()).all() and (proba.to_numpy() > 0).all()
+        assert np.allclose(proba.sum(axis=1), 1.0)
+        assert set(model.history_) == {"train", "holdout", "holdout_steps"}
+
+        # Any row order gives the same per-row probabilities (real frames are
+        # sorted; this one is not), and unseen categories / missing sensors
+        # are tolerated.
+        shuffled = event_df.sample(frac=1.0, random_state=1)
+        pd.testing.assert_frame_equal(
+            model.predict_proba(shuffled), proba.loc[shuffled.index]
+        )
+        odd = shuffled.copy()
+        odd["severity"] = 99
+        odd["operator_group"] = "G9"
+        odd["load_reading"] = np.nan
+        odd_proba = model.predict_proba(odd)
+        assert np.isfinite(odd_proba.to_numpy()).all()
+        assert np.allclose(odd_proba.sum(axis=1), 1.0)
+
+    def test_causality(self, event_df):
+        model = GRUNextEvent(**self.FAST).fit(event_df)
+        assert_predictions_are_causal(model, event_df)
+
+    def test_predict_path_matches_training_path(self, event_df):
+        """Scoring the early-stopping rows through ``predict_proba`` reproduces
+        the holdout loss the trainer computed."""
+        model = GRUNextEvent(**self.FAST).fit(event_df, eval_histories=event_df)
+        assert _mean_cost(model, event_df) == pytest.approx(
+            min(model.history_["holdout"]), abs=1e-3
+        )
+
+    def test_learns_a_deterministic_cycle(self):
+        df = _chain_df(n_sequences=3, length=30)  # A -> B -> C -> A ...
+        model = GRUNextEvent(
+            hidden=8,
+            layers=1,
+            min_position=0,
+            epochs=80,
+            patience=80,
+            batch_size=1,
+            lr=0.05,
+            dropout=0.0,
+        ).fit(df)
+        assert _mean_cost(model, df) < 0.3 < np.log(3)
+
+    def test_history_features_reach_the_input(self, event_df):
+        raw = GRUNextEvent(**self.FAST).fit(event_df)
+        hybrid = GRUNextEvent(
+            feature_groups=("window_shares", "streaks"), **self.FAST
+        ).fit(event_df)
+        assert "share_A_w10" in hybrid.processor_.feature_columns_in_
+        assert "share_A_w10" not in raw.processor_.feature_columns_in_
+        # per-class columns stay pinned when a class is absent at predict time
+        without_c = event_df[event_df["event_type"] != "C"]
+        assert np.allclose(hybrid.predict_proba(without_c).sum(axis=1), 1.0)

@@ -10,8 +10,8 @@ implements::
 ``predict_proba`` row ``t`` returns ``P(event_type[t+1] | events 0..t)`` of the
 same sequence, including each sequence's last row — exactly the test-time
 prediction. Because the interface speaks in raw histories, tabular models do
-their own framing internally while sequence models (the GRU) can skip it
-entirely; validation and training never care.
+their own framing internally while sequence models (GRU, transformer) can
+skip it entirely; validation and training never care.
 
 Training/evaluation orchestration lives in :mod:`eventflow.main`.
 
@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 import torch
 from catboost import CatBoostClassifier, Pool
+from pandas.api.types import is_string_dtype
 from torch import nn
 
 from eventflow.processing import (
@@ -185,6 +186,12 @@ class CatBoostNextEvent(NextEventModel):
         snapshot (``HISTORY_FEATURE_GROUPS`` = all of them; default none).
     window_sizes:
         Window lengths (in events) for the windowed groups.
+    lag_columns:
+        Per-event columns that are lagged ``n_lags`` times (``*_lag_0`` is the
+        current event, ``START`` where the history is shorter; columns absent
+        from the data are skipped). The default lags the event and subsystem
+        identity; any raw per-event column works, e.g.
+        ``("event_type", "severity", "operator_group", "load_reading")``.
     """
 
     def __init__(
@@ -194,6 +201,7 @@ class CatBoostNextEvent(NextEventModel):
         context_only: bool = False,
         feature_groups: tuple[str, ...] = (),
         window_sizes: tuple[int, ...] = (10, 20, 50),
+        lag_columns: tuple[str, ...] = ("event_type", "subsystem"),
         **params,
     ):
         self.n_lags = n_lags
@@ -201,6 +209,7 @@ class CatBoostNextEvent(NextEventModel):
         self.context_only = context_only
         self.feature_groups = tuple(feature_groups)
         self.window_sizes = tuple(window_sizes)
+        self.lag_columns = tuple(lag_columns)
         self.params: dict = {
             "loss_function": "MultiClass",
             "eval_metric": "MultiClass",
@@ -237,12 +246,15 @@ class CatBoostNextEvent(NextEventModel):
             out = {
                 column: sdf[column] for column in sdf.columns if column != "sequence_id"
             }
-        for k in range(self.n_lags):
-            out[f"event_lag_{k}"] = grouped["event_type"].shift(k).fillna(START_TOKEN)
-            if "subsystem" in sdf:
-                out[f"subsystem_lag_{k}"] = (
-                    grouped["subsystem"].shift(k).fillna(START_TOKEN)
-                )
+        for column in self.lag_columns:
+            if column not in sdf:  # e.g. no subsystem column in the data
+                continue
+            name = "event" if column == "event_type" else column  # event_lag_k
+            for k in range(self.n_lags):
+                lag = grouped[column].shift(k)
+                if is_string_dtype(lag):
+                    lag = lag.fillna(START_TOKEN)
+                out[f"{name}_lag_{k}"] = lag
         features = pd.DataFrame(out, index=sdf.index)
         return features.iloc[np.argsort(order)]
 
@@ -360,6 +372,27 @@ def _encode(processor: DataProcessor, frame: pd.DataFrame) -> tuple:
     return torch.from_numpy(codes), torch.from_numpy(numeric)
 
 
+def _lr_schedule(optimizer, schedule: str, total_steps: int):
+    """``None`` for a constant learning rate; ``"warmup_cosine"`` is a per-step
+    schedule with a linear warmup over the first 5% of the steps and a cosine
+    decay to zero afterwards."""
+    if schedule == "constant":
+        return None
+    if schedule != "warmup_cosine":
+        raise ValueError(
+            f"schedule must be 'constant' or 'warmup_cosine', got {schedule!r}"
+        )
+    warmup = max(1, total_steps // 20)
+
+    def factor(step: int) -> float:
+        if step < warmup:
+            return (step + 1) / warmup
+        progress = (step - warmup) / max(total_steps - warmup, 1)
+        return 0.5 * (1.0 + np.cos(np.pi * min(progress, 1.0)))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
+
+
 def _fit_torch(
     network: nn.Module,
     train_batches: list,
@@ -370,6 +403,8 @@ def _fit_torch(
     lr: float,
     weight_decay: float,
     logger=None,
+    schedule: str = "constant",
+    grad_clip: float = 0.0,
 ) -> dict:
     """Train ``network`` on the best available device; return per-step history.
 
@@ -377,13 +412,15 @@ def _fit_torch(
     the holdout cross-entropy per epoch (``holdout_steps`` marks the batch
     step of each epoch end). Holdout loss drives early stopping and
     best-weight restore. ``logger(payload, step)``, when given, receives the
-    same values live.
+    same values live. ``schedule`` picks the learning-rate schedule
+    (:func:`_lr_schedule`); ``grad_clip`` > 0 clips the gradient norm.
     """
     device = torch.device("cuda" if IS_GPU_AVAILABLE else "cpu")
     network.to(device)
     optimizer = torch.optim.AdamW(
         network.parameters(), lr=lr, weight_decay=weight_decay
     )
+    scheduler = _lr_schedule(optimizer, schedule, epochs * len(train_batches))
     history = {"train": [], "holdout": [], "holdout_steps": []}
     best_loss, best_state, stale, step = float("inf"), None, 0, 0
     for _ in range(epochs):
@@ -394,7 +431,11 @@ def _fit_torch(
             optimizer.zero_grad()
             loss = network.loss(inputs, target)
             loss.backward()
+            if grad_clip:
+                nn.utils.clip_grad_norm_(network.parameters(), grad_clip)
             optimizer.step()
+            if scheduler:
+                scheduler.step()
             loss_value = loss.item()
             history["train"].append(loss_value)
             if logger:
@@ -469,6 +510,7 @@ class MLPNextEvent(NextEventModel):
         context_only: bool = False,
         feature_groups: tuple[str, ...] = (),
         window_sizes: tuple[int, ...] = (10, 20, 50),
+        lag_columns: tuple[str, ...] = ("event_type", "subsystem"),
         hidden: tuple[int, ...] = (256, 128),
         dropout: float = 0.2,
         epochs: int = 30,
@@ -483,11 +525,13 @@ class MLPNextEvent(NextEventModel):
         self.context_only = context_only
         self.feature_groups = tuple(feature_groups)
         self.window_sizes = tuple(window_sizes)
+        self.lag_columns = tuple(lag_columns)
         self.params: dict = {
             "n_lags": n_lags,
             "context_only": context_only,
             "feature_groups": list(self.feature_groups),
             "window_sizes": list(self.window_sizes),
+            "lag_columns": list(self.lag_columns),
             "hidden": list(hidden),
             "dropout": dropout,
             "epochs": epochs,
@@ -499,19 +543,6 @@ class MLPNextEvent(NextEventModel):
         self.lr, self.weight_decay = lr, weight_decay
         self.network: _MLPNet | None = None
 
-    def _snapshot(self, histories: pd.DataFrame) -> pd.DataFrame:
-        """The CatBoost lag snapshot (shared representation, see that class)."""
-        builder = CatBoostNextEvent(
-            n_lags=self.n_lags,
-            min_position=self.min_position,
-            context_only=self.context_only,
-            feature_groups=self.feature_groups,
-            window_sizes=self.window_sizes,
-        )
-        if hasattr(self, "classes_"):  # pin per-class columns after fitting
-            builder.classes_ = self.classes_
-        return builder._build_features(histories)
-
     def fit(self, histories, eval_histories=None):
         y = next_event_type(histories)
         self.classes_ = sorted(y.dropna().unique().tolist())
@@ -520,7 +551,7 @@ class MLPNextEvent(NextEventModel):
             y.notna() & (histories["event_index"].to_numpy() >= self.min_position)
         ).to_numpy()
 
-        snapshot = self._snapshot(histories)[keep]
+        snapshot = _snapshot(histories, self)[keep]
         self.processor_ = _embedding_processor().fit(snapshot)  # training rows only
         x_cat, x_num = _encode(self.processor_, snapshot)
         target = torch.from_numpy(y[keep].map(class_to_index).to_numpy(dtype=np.int64))
@@ -532,7 +563,7 @@ class MLPNextEvent(NextEventModel):
                 & (eval_histories["event_index"].to_numpy() >= self.min_position)
             ).to_numpy()
             eval_cat, eval_num = _encode(
-                self.processor_, self._snapshot(eval_histories)[keep_eval]
+                self.processor_, _snapshot(eval_histories, self)[keep_eval]
             )
             eval_target = torch.from_numpy(
                 y_eval[keep_eval].map(class_to_index).to_numpy(dtype=np.int64)
@@ -582,7 +613,7 @@ class MLPNextEvent(NextEventModel):
     def predict_proba(self, histories: pd.DataFrame) -> pd.DataFrame:
         if self.network is None:
             raise RuntimeError("Model is not fitted.")
-        x_cat, x_num = _encode(self.processor_, self._snapshot(histories))
+        x_cat, x_num = _encode(self.processor_, _snapshot(histories, self))
         self.network.eval()
         with torch.no_grad():
             logits = self.network(x_cat, x_num)
@@ -590,13 +621,47 @@ class MLPNextEvent(NextEventModel):
         return pd.DataFrame(proba, columns=self.classes_, index=histories.index)
 
 
-# --- recurrent model ---
+# --- sequence models ---
+# Deep models that read the history one event at a time: the per-event rows
+# of a sorted history are the input sequence, the loss is taken at every
+# transition, and ``predict_proba`` returns one probability row per event row.
 
 IGNORE_INDEX = -100  # target code at steps that carry no loss
+MAX_STEPS = 512  # learned position table (histories are at most 250 events)
+BIN_LIMIT = 5.0  # value tokens span z-scores in [-BIN_LIMIT, BIN_LIMIT]
 
 
-class _GRUNet(nn.Module):
-    """Embeddings + numerics -> projection -> GRU -> class logits at every step."""
+def _snapshot(histories, model) -> pd.DataFrame:
+    """The CatBoost lag snapshot for ``model``'s framing (``n_lags``,
+    ``lag_columns``, ``context_only``, ``feature_groups``, ``window_sizes``).
+    Per-class feature columns are pinned to ``model``'s fitted classes once it
+    has them."""
+    builder = CatBoostNextEvent(
+        n_lags=model.n_lags,
+        min_position=model.min_position,
+        context_only=model.context_only,
+        feature_groups=model.feature_groups,
+        window_sizes=model.window_sizes,
+        lag_columns=model.lag_columns,
+    )
+    if hasattr(model, "classes_"):
+        builder.classes_ = model.classes_
+    return builder._build_features(histories)
+
+
+class _StepNet(nn.Module):
+    """A net with class logits at every step; the loss skips steps whose
+    target is ``IGNORE_INDEX``."""
+
+    def loss(self, inputs, target):
+        logits = self.forward(*inputs)
+        return nn.functional.cross_entropy(
+            logits.flatten(0, 1), target.flatten(), ignore_index=IGNORE_INDEX
+        )
+
+
+class _GRUNet(_StepNet):
+    """Embeddings + numerics -> projection -> GRU."""
 
     def __init__(self, cat_sizes, n_num, n_classes, emb_dim, hidden, layers, dropout):
         super().__init__()
@@ -634,10 +699,92 @@ class _GRUNet(nn.Module):
         )
         return self.head(out)
 
-    def loss(self, inputs, target):
-        logits = self.forward(*inputs)
-        return nn.functional.cross_entropy(
-            logits.flatten(0, 1), target.flatten(), ignore_index=IGNORE_INDEX
+
+class _TransformerNet(_StepNet):
+    """Snapshot tokens -> causal transformer.
+
+    ``numeric`` picks how the numeric columns enter a token: ``"linear"``
+    projects them; ``"bins"`` buckets each standardized value into ``n_bins``
+    uniform tokens with one embedding table per column (Chronos-style value
+    tokenization); ``"patch"`` projects the last ``patch_len`` events' values
+    together through a 1-D convolution (TimesFM-style patching, stride 1).
+    """
+
+    def __init__(
+        self,
+        cat_sizes,
+        n_num,
+        n_classes,
+        d_model,
+        layers,
+        heads,
+        dropout,
+        numeric,
+        n_bins,
+        patch_len,
+    ):
+        super().__init__()
+        if numeric not in ("linear", "bins", "patch"):
+            raise ValueError(
+                f"numeric must be 'linear', 'bins' or 'patch', got {numeric!r}"
+            )
+        self.numeric, self.n_bins, self.patch_len = numeric, n_bins, patch_len
+        self.embeddings = nn.ModuleList(
+            nn.Embedding(size, d_model, padding_idx=0) for size in cat_sizes
+        )
+        if numeric == "linear":
+            self.values = nn.Linear(n_num, d_model)
+        elif numeric == "bins":
+            self.values = nn.ModuleList(
+                nn.Embedding(n_bins, d_model) for _ in range(n_num)
+            )
+        else:
+            self.values = nn.Conv1d(n_num, d_model, kernel_size=patch_len)
+        self.position = nn.Embedding(MAX_STEPS, d_model)
+        # Small-std embeddings: a token sums many tables, so unit-variance
+        # ones would swamp the residual stream.
+        tables = [self.position, *self.embeddings]
+        tables += list(self.values) if numeric == "bins" else []
+        for embedding in tables:
+            nn.init.normal_(embedding.weight, std=0.02)
+        block = nn.TransformerEncoderLayer(
+            d_model,
+            heads,
+            dim_feedforward=4 * d_model,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(
+            block, layers, norm=nn.LayerNorm(d_model), enable_nested_tensor=False
+        )
+        self.head = nn.Linear(d_model, n_classes)
+
+    def _values(self, nums):
+        """The numeric part of a token: ``[batch, steps, d_model]``."""
+        if self.numeric == "linear":
+            return self.values(nums)
+        if self.numeric == "bins":
+            ids = ((nums + BIN_LIMIT) / (2 * BIN_LIMIT) * self.n_bins).long()
+            ids.clamp_(0, self.n_bins - 1)  # edge bins are unbounded
+            return sum(emb(ids[..., j]) for j, emb in enumerate(self.values))
+        padded = nn.functional.pad(
+            nums.transpose(1, 2), (self.patch_len - 1, 0)
+        )  # past events only
+        return self.values(padded).transpose(1, 2)
+
+    def forward(self, codes, nums, lengths):
+        tokens = self.position.weight[: codes.shape[1]] + self._values(nums)
+        for j, emb in enumerate(self.embeddings):
+            tokens = tokens + emb(codes[..., j])
+        steps = torch.arange(codes.shape[1], device=codes.device)
+        causal = torch.triu(
+            torch.ones(len(steps), len(steps), dtype=torch.bool, device=codes.device), 1
+        )
+        padding = steps[None, :] >= lengths[:, None]
+        return self.head(
+            self.encoder(tokens, mask=causal, src_key_padding_mask=padding)
         )
 
 
@@ -658,50 +805,30 @@ def _sequence_batches(codes, nums, lengths, target, batch_size):
         yield index, inputs, None if target is None else target[index]
 
 
-class GRUNextEvent(NextEventModel):
-    """GRU over the event sequence: one causal pass per sequence.
+class _SequenceModel(NextEventModel):
+    """Reads histories one event at a time.
 
-    Step ``t`` reads the event's categorical fields (embedded), the log time
-    gap, its sensor readings and the selected history feature groups
-    (:func:`eventflow.processing.add_history_features`), standardized on the
-    training rows. The recurrent state replaces the snapshot models'
-    ``n_lags`` window with the whole history, so ``n_lags`` does not apply
-    here. The loss is taken at every transition with ``event_index >=
-    min_position``; ``predict_proba`` returns one probability row per event row.
+    ``_frame`` turns a history into its per-event input rows sorted by
+    (sequence, event) — sequences back to back — keeping ``sequence_id`` and
+    ``event_index`` for the layout and the loss mask; ``_network`` builds the
+    net. The loss is taken at every transition with ``event_index >=
+    min_position``; ``predict_proba`` returns one probability row per event
+    row, in the input's order.
     """
-
-    # subsystem is a function of event_type (EDA), so it is left out.
-    CATEGORICALS = (
-        "event_type",
-        "severity",
-        "shift_code",
-        "operator_group",
-        "device_family",
-        "firmware_channel",
-    )
 
     def __init__(
         self,
-        hidden: int = 128,
-        layers: int = 2,
-        emb_dim: int = 16,
-        dropout: float = 0.2,
-        min_position: int = 50,
-        feature_groups: tuple[str, ...] = (),
-        window_sizes: tuple[int, ...] = (10, 20, 50),
-        epochs: int = 40,
-        patience: int = 5,
-        batch_size: int = 64,
-        lr: float = 1e-3,
-        weight_decay: float = 1e-4,
-        **params,
+        min_position,
+        feature_groups,
+        window_sizes,
+        epochs,
+        patience,
+        batch_size,
+        lr,
+        weight_decay,
+        schedule="constant",
+        grad_clip=0.0,
     ):
-        self.hidden, self.layers, self.emb_dim, self.dropout = (
-            hidden,
-            layers,
-            emb_dim,
-            dropout,
-        )
         self.min_position = min_position
         self.feature_groups, self.window_sizes = (
             tuple(feature_groups),
@@ -709,11 +836,8 @@ class GRUNextEvent(NextEventModel):
         )
         self.epochs, self.patience, self.batch_size = epochs, patience, batch_size
         self.lr, self.weight_decay = lr, weight_decay
+        self.schedule, self.grad_clip = schedule, grad_clip
         self.params: dict = {
-            "hidden": hidden,
-            "layers": layers,
-            "emb_dim": emb_dim,
-            "dropout": dropout,
             "min_position": min_position,
             "feature_groups": list(self.feature_groups),
             "window_sizes": list(self.window_sizes),
@@ -721,29 +845,16 @@ class GRUNextEvent(NextEventModel):
             "patience": patience,
             "batch_size": batch_size,
             "lr": lr,
-        } | params
-        self.network: _GRUNet | None = None
+            "schedule": schedule,
+            "grad_clip": grad_clip,
+        }
+        self.network = None
 
     def _frame(self, histories):
-        """Per-event inputs sorted by (sequence, event), plus the sort order:
-        categorical fields, ``log_gap``, sensors and the history features.
-        ``sequence_id`` / ``event_index`` stay for the sequence layout and the
-        loss mask; ``timestamp`` and ``subsystem`` are not inputs."""
-        frame = add_history_features(
-            histories,
-            groups=self.feature_groups,
-            window_sizes=self.window_sizes,
-            classes=getattr(
-                self, "classes_", None
-            ),  # pin per-class columns once fitted
-        )
-        frame, order = _sorted_copy(frame)
-        gap = frame.groupby("sequence_id", sort=False)["timestamp"].diff()
-        frame = frame.drop(columns=["timestamp", "subsystem"], errors="ignore")
-        frame["log_gap"] = np.log1p(gap.fillna(0.0).clip(lower=0.0))  # 0: first event
-        for column in self.CATEGORICALS:
-            frame[column] = frame[column].astype("string")  # severity/shift_code: int64
-        return frame, order
+        raise NotImplementedError
+
+    def _network(self, processor: DataProcessor, n_classes: int) -> _StepNet:
+        raise NotImplementedError
 
     def _sequences(self, frame, targets=None):
         """``(codes, nums, lengths, target)``: one row per event, sequences back
@@ -783,17 +894,7 @@ class GRUNextEvent(NextEventModel):
         if eval_histories is not None:
             holdout = self._training_batches(self._frame(eval_histories)[0])
 
-        categories = self.processor_.categorical_encoder_.categories_
-        network = _GRUNet(
-            [len(values) + 1 for values in categories],
-            len(self.processor_.numeric_columns_)
-            + len(self.processor_.missing_columns_),
-            len(self.classes_),
-            self.emb_dim,
-            self.hidden,
-            self.layers,
-            self.dropout,
-        )
+        network = self._network(self.processor_, len(self.classes_))
         logger = getattr(self, "logger", None)
         self.history_ = _fit_torch(
             network,
@@ -804,6 +905,8 @@ class GRUNextEvent(NextEventModel):
             lr=self.lr,
             weight_decay=self.weight_decay,
             logger=logger,
+            schedule=self.schedule,
+            grad_clip=self.grad_clip,
         )
         self.history_live_ = logger is not None
         self.network = network
@@ -827,12 +930,202 @@ class GRUNextEvent(NextEventModel):
         return pd.DataFrame(rows, columns=self.classes_, index=histories.index)
 
 
+class GRUNextEvent(_SequenceModel):
+    """GRU over the event sequence.
+
+    Step ``t`` reads the event's categorical fields (embedded), the log time
+    gap, its sensor readings and the selected history feature groups
+    (:func:`eventflow.processing.add_history_features`). The recurrent state
+    carries the whole history, so there is no ``n_lags`` here.
+    """
+
+    # subsystem is a function of event_type (EDA), so it is left out.
+    CATEGORICALS = (
+        "event_type",
+        "severity",
+        "shift_code",
+        "operator_group",
+        "device_family",
+        "firmware_channel",
+    )
+
+    def __init__(
+        self,
+        hidden: int = 128,
+        layers: int = 2,
+        emb_dim: int = 16,
+        dropout: float = 0.2,
+        min_position: int = 50,
+        feature_groups: tuple[str, ...] = (),
+        window_sizes: tuple[int, ...] = (10, 20, 50),
+        epochs: int = 40,
+        patience: int = 5,
+        batch_size: int = 64,
+        lr: float = 1e-3,
+        weight_decay: float = 1e-4,
+        schedule: str = "constant",
+        grad_clip: float = 0.0,
+        **params,
+    ):
+        self.hidden, self.layers, self.emb_dim, self.dropout = (
+            hidden,
+            layers,
+            emb_dim,
+            dropout,
+        )
+        super().__init__(
+            min_position,
+            feature_groups,
+            window_sizes,
+            epochs,
+            patience,
+            batch_size,
+            lr,
+            weight_decay,
+            schedule,
+            grad_clip,
+        )
+        self.params |= {
+            "hidden": hidden,
+            "layers": layers,
+            "emb_dim": emb_dim,
+            "dropout": dropout,
+        } | params
+
+    def _frame(self, histories):
+        """Per-event inputs sorted by (sequence, event), plus the sort order:
+        categorical fields, ``log_gap``, sensors and the history features.
+        ``timestamp`` and ``subsystem`` are not inputs."""
+        frame = add_history_features(
+            histories,
+            groups=self.feature_groups,
+            window_sizes=self.window_sizes,
+            classes=getattr(
+                self, "classes_", None
+            ),  # pin per-class columns once fitted
+        )
+        frame, order = _sorted_copy(frame)
+        gap = frame.groupby("sequence_id", sort=False)["timestamp"].diff()
+        frame = frame.drop(columns=["timestamp", "subsystem"], errors="ignore")
+        frame["log_gap"] = np.log1p(gap.fillna(0.0).clip(lower=0.0))  # 0: first event
+        for column in self.CATEGORICALS:
+            frame[column] = frame[column].astype("string")  # severity/shift_code: int64
+        return frame, order
+
+    def _network(self, processor: DataProcessor, n_classes: int) -> _StepNet:
+        sizes = [
+            len(values) + 1 for values in processor.categorical_encoder_.categories_
+        ]
+        return _GRUNet(
+            sizes,
+            len(processor.numeric_columns_) + len(processor.missing_columns_),
+            n_classes,
+            self.emb_dim,
+            self.hidden,
+            self.layers,
+            self.dropout,
+        )
+
+
+class TransformerNextEvent(_SequenceModel):
+    """Causal transformer over the lag snapshot: one token per event, built
+    from the same rows the MLP sees (lags, context, sensors, history
+    features). ``numeric`` selects the tokenization of the numeric columns
+    (see :class:`_TransformerNet`).
+    """
+
+    def __init__(
+        self,
+        d_model: int = 128,
+        layers: int = 4,
+        heads: int = 4,
+        dropout: float = 0.1,
+        numeric: str = "linear",
+        n_bins: int = 64,
+        patch_len: int = 8,
+        n_lags: int = 5,
+        min_position: int = 50,
+        context_only: bool = False,
+        feature_groups: tuple[str, ...] = (),
+        window_sizes: tuple[int, ...] = (10, 20, 50),
+        lag_columns: tuple[str, ...] = ("event_type", "subsystem"),
+        epochs: int = 40,
+        patience: int = 5,
+        batch_size: int = 64,
+        lr: float = 1e-3,
+        weight_decay: float = 1e-4,
+        schedule: str = "constant",
+        grad_clip: float = 0.0,
+        **params,
+    ):
+        self.d_model, self.layers, self.heads, self.dropout = (
+            d_model,
+            layers,
+            heads,
+            dropout,
+        )
+        self.numeric, self.n_bins, self.patch_len = numeric, n_bins, patch_len
+        self.n_lags, self.context_only = n_lags, context_only
+        self.lag_columns = tuple(lag_columns)
+        super().__init__(
+            min_position,
+            feature_groups,
+            window_sizes,
+            epochs,
+            patience,
+            batch_size,
+            lr,
+            weight_decay,
+            schedule,
+            grad_clip,
+        )
+        self.params |= {
+            "d_model": d_model,
+            "layers": layers,
+            "heads": heads,
+            "dropout": dropout,
+            "numeric": numeric,
+            "n_bins": n_bins,
+            "patch_len": patch_len,
+            "n_lags": n_lags,
+            "context_only": context_only,
+            "lag_columns": list(self.lag_columns),
+        } | params
+
+    def _frame(self, histories):
+        """The lag snapshot as per-event rows, sorted by (sequence, event)."""
+        frame = _snapshot(histories, self)
+        frame["position"] = frame[
+            "event_index"
+        ]  # event_index is an input for the snapshot models
+        frame["sequence_id"] = histories["sequence_id"].to_numpy()
+        return _sorted_copy(frame)
+
+    def _network(self, processor: DataProcessor, n_classes: int) -> _StepNet:
+        sizes = [
+            len(values) + 1 for values in processor.categorical_encoder_.categories_
+        ]
+        return _TransformerNet(
+            sizes,
+            len(processor.numeric_columns_) + len(processor.missing_columns_),
+            n_classes,
+            self.d_model,
+            self.layers,
+            self.heads,
+            self.dropout,
+            self.numeric,
+            self.n_bins,
+            self.patch_len,
+        )
+
+
 MODEL_REGISTRY: dict[str, type[NextEventModel]] = {
     "marginal": MarginalModel,
     "previous_event": PreviousEventModel,
     "catboost": CatBoostNextEvent,
     "mlp": MLPNextEvent,
     "gru": GRUNextEvent,
+    "transformer": TransformerNextEvent,
 }
 
 

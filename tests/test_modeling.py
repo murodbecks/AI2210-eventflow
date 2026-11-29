@@ -5,13 +5,15 @@ from typing import ClassVar
 import numpy as np
 import pandas as pd
 import pytest
+import torch
 
 from eventflow.modeling import (
     CatBoostNextEvent,
-    GRUNextEvent,
     MarginalModel,
     MLPNextEvent,
     PreviousEventModel,
+    _lr_schedule,
+    make_model,
     next_event_type,
 )
 from eventflow.processing import HISTORY_FEATURE_GROUPS
@@ -207,6 +209,87 @@ class TestHistoryFeatures:
         assert np.isfinite(proba.to_numpy()).all()
 
 
+class TestLagColumns:
+    """``lag_columns`` decides which per-event columns the snapshot lags."""
+
+    def test_default_lags_event_and_subsystem_only(self, event_df):
+        columns = CatBoostNextEvent(min_position=0)._build_features(event_df).columns
+        assert {"event_lag_0", "subsystem_lag_4"} <= set(columns)
+        assert not any(
+            c.startswith(("severity_lag", "load_reading_lag")) for c in columns
+        )
+
+    def test_any_per_event_column_can_be_lagged(self, event_df):
+        features = CatBoostNextEvent(
+            min_position=0,
+            n_lags=2,
+            lag_columns=("event_type", "severity", "operator_group", "load_reading"),
+        )._build_features(event_df)
+        assert "subsystem_lag_0" not in features
+        assert "event_lag_1" in features and "severity_lag_1" in features
+        # the first event of S0: string lags read START, numeric lags are NaN
+        first = features.loc[
+            event_df.index[
+                (event_df["sequence_id"] == "S0") & (event_df["event_index"] == 0)
+            ][0]
+        ]
+        assert first["operator_group_lag_1"] == "START"
+        assert np.isnan(first["load_reading_lag_1"])
+        second = features.loc[
+            event_df.index[
+                (event_df["sequence_id"] == "S0") & (event_df["event_index"] == 1)
+            ][0]
+        ]
+        assert (
+            second["severity_lag_1"]
+            == event_df.loc[
+                (event_df["sequence_id"] == "S0") & (event_df["event_index"] == 0),
+                "severity",
+            ].iloc[0]
+        )
+
+    def test_no_lags_and_absent_column(self, event_df):
+        builder = CatBoostNextEvent(min_position=0, n_lags=0)
+        assert not any("_lag_" in c for c in builder._build_features(event_df).columns)
+        # columns absent from the data are skipped (subsystem is optional)
+        columns = (
+            CatBoostNextEvent(min_position=0, lag_columns=("nope", "event_type"))
+            ._build_features(event_df)
+            .columns
+        )
+        assert "event_lag_0" in columns and not any(
+            c.startswith("nope") for c in columns
+        )
+
+    def test_causality_with_sensor_lags(self, event_df):
+        model = CatBoostNextEvent(
+            min_position=0,
+            n_lags=3,
+            lag_columns=(
+                "event_type",
+                "severity",
+                "load_reading",
+                "temperature_reading",
+            ),
+            **FAST_PARAMS,
+        ).fit(event_df)
+        assert_predictions_are_causal(model, event_df)
+
+    def test_mlp_consumes_extra_lags(self, event_df):
+        model = MLPNextEvent(
+            min_position=0,
+            hidden=(16,),
+            epochs=5,
+            patience=5,
+            batch_size=64,
+            lr=0.01,
+            n_lags=2,
+            lag_columns=("event_type", "severity", "load_reading"),
+        ).fit(event_df)
+        assert "severity_lag_1" in model.processor_.feature_columns_in_
+        assert np.allclose(model.predict_proba(event_df).sum(axis=1), 1.0)
+
+
 class TestDeepModels:
     # Tiny CPU training configs; the suite must not need a GPU.
     MLP_FAST: ClassVar[dict] = {
@@ -265,23 +348,33 @@ def _mean_cost(model, df: pd.DataFrame) -> float:
     return float(-np.log(np.clip(p, 1e-12, 1)).mean())
 
 
-class TestGRUNextEvent:
+def _tiny(name: str, **overrides):
+    """A tiny CPU configuration of a sequence model."""
+    fast = {"min_position": 0, "epochs": 3, "patience": 3, "batch_size": 4, "lr": 0.02}
+    small = (
+        {"hidden": 8, "layers": 1, "emb_dim": 4}
+        if name == "gru"
+        else {"d_model": 16, "layers": 1, "heads": 2}
+    )
+    return make_model(name, **{**fast, **small, **overrides})
+
+
+SEQUENCE_MODELS = [
+    ("gru", {}),
+    ("transformer", {"numeric": "linear"}),
+    ("transformer", {"numeric": "bins"}),
+    ("transformer", {"numeric": "patch"}),
+]
+
+
+class TestSequenceModels:
     """The prediction path is tested as hard as the training path: an earlier
     GRU trained to a 1.48 holdout loss and scored 30 on validation because
     ``predict_proba`` handed rows back misaligned."""
 
-    FAST: ClassVar[dict] = {  # tiny CPU config
-        "hidden": 8,
-        "layers": 1,
-        "min_position": 0,
-        "epochs": 3,
-        "patience": 3,
-        "batch_size": 4,
-        "lr": 0.02,
-    }
-
-    def test_contract_and_row_order_invariance(self, event_df):
-        model = GRUNextEvent(**self.FAST).fit(event_df)
+    @pytest.mark.parametrize("name, overrides", SEQUENCE_MODELS)
+    def test_contract_and_row_order_invariance(self, event_df, name, overrides):
+        model = _tiny(name, **overrides).fit(event_df)
         proba = model.predict_proba(event_df)
         assert list(proba.columns) == model.classes_
         assert proba.index.equals(event_df.index)
@@ -304,39 +397,77 @@ class TestGRUNextEvent:
         assert np.isfinite(odd_proba.to_numpy()).all()
         assert np.allclose(odd_proba.sum(axis=1), 1.0)
 
-    def test_causality(self, event_df):
-        model = GRUNextEvent(**self.FAST).fit(event_df)
+    @pytest.mark.parametrize("name, overrides", SEQUENCE_MODELS)
+    def test_causality(self, event_df, name, overrides):
+        model = _tiny(name, **overrides).fit(event_df)
         assert_predictions_are_causal(model, event_df)
 
-    def test_predict_path_matches_training_path(self, event_df):
+    @pytest.mark.parametrize("name, overrides", SEQUENCE_MODELS)
+    def test_predict_path_matches_training_path(self, event_df, name, overrides):
         """Scoring the early-stopping rows through ``predict_proba`` reproduces
         the holdout loss the trainer computed."""
-        model = GRUNextEvent(**self.FAST).fit(event_df, eval_histories=event_df)
+        model = _tiny(name, **overrides).fit(event_df, eval_histories=event_df)
         assert _mean_cost(model, event_df) == pytest.approx(
             min(model.history_["holdout"]), abs=1e-3
         )
 
-    def test_learns_a_deterministic_cycle(self):
+    @pytest.mark.parametrize("name, overrides", SEQUENCE_MODELS)
+    def test_learns_a_deterministic_cycle(self, name, overrides):
         df = _chain_df(n_sequences=3, length=30)  # A -> B -> C -> A ...
-        model = GRUNextEvent(
-            hidden=8,
-            layers=1,
-            min_position=0,
+        model = _tiny(
+            name,
             epochs=80,
             patience=80,
             batch_size=1,
             lr=0.05,
             dropout=0.0,
+            **overrides,
         ).fit(df)
         assert _mean_cost(model, df) < 0.3 < np.log(3)
 
-    def test_history_features_reach_the_input(self, event_df):
-        raw = GRUNextEvent(**self.FAST).fit(event_df)
-        hybrid = GRUNextEvent(
-            feature_groups=("window_shares", "streaks"), **self.FAST
-        ).fit(event_df)
+    def test_history_features_reach_the_gru_input(self, event_df):
+        raw = _tiny("gru").fit(event_df)
+        hybrid = _tiny("gru", feature_groups=("window_shares", "streaks")).fit(event_df)
         assert "share_A_w10" in hybrid.processor_.feature_columns_in_
         assert "share_A_w10" not in raw.processor_.feature_columns_in_
         # per-class columns stay pinned when a class is absent at predict time
         without_c = event_df[event_df["event_type"] != "C"]
         assert np.allclose(hybrid.predict_proba(without_c).sum(axis=1), 1.0)
+
+    def test_lags_and_features_reach_the_transformer_input(self, event_df):
+        columns = (
+            _tiny("transformer", n_lags=3, feature_groups=("window_shares",))
+            .fit(event_df)
+            .processor_.feature_columns_in_
+        )
+        assert {"event_lag_0", "event_lag_2", "subsystem_lag_2", "share_A_w10"} <= set(
+            columns
+        )
+        with pytest.raises(ValueError, match="numeric must be"):
+            _tiny("transformer", numeric="magic").fit(event_df)
+
+    def test_transformer_without_lags_and_with_warmup_schedule(self, event_df):
+        model = _tiny(
+            "transformer", n_lags=0, schedule="warmup_cosine", grad_clip=1.0
+        ).fit(event_df)
+        assert not any("_lag_" in c for c in model.processor_.feature_columns_in_)
+        assert np.allclose(model.predict_proba(event_df).sum(axis=1), 1.0)
+        with pytest.raises(ValueError, match="schedule must be"):
+            _tiny("gru", schedule="magic").fit(event_df)
+
+    def test_warmup_cosine_schedule_shape(self):
+        optimizer = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(1))], lr=1.0)
+        assert _lr_schedule(optimizer, "constant", 100) is None
+        scheduler = _lr_schedule(optimizer, "warmup_cosine", total_steps=100)
+        initial = optimizer.param_groups[0]["lr"]
+        learning_rates = []
+        for _ in range(100):
+            scheduler.step()
+            learning_rates.append(optimizer.param_groups[0]["lr"])
+        assert initial == pytest.approx(0.2)  # 5 warmup steps: 1/5
+        assert learning_rates[0] == pytest.approx(0.4)
+        assert max(learning_rates) == pytest.approx(1.0)
+        assert learning_rates[-1] == pytest.approx(0.0, abs=1e-3)  # cosine floor
+        assert learning_rates == sorted(learning_rates[:4]) + sorted(
+            learning_rates[4:], reverse=True
+        )

@@ -64,6 +64,7 @@ PREDICTIONS_DIR = Path("results/predictions")
 # a run's inputs (lags, position cutoff, feature groups, windows) are on record.
 FRAMING_ATTRIBUTES = (
     "n_lags",
+    "lag_columns",
     "min_position",
     "context_only",
     "feature_groups",

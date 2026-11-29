@@ -59,11 +59,14 @@ uv run python -m eventflow.main --model catboost --test               # final: t
 uv run python -m eventflow.main --model catboost --test --score-test  # + final test Log Loss
 ```
 
-**Feature groups** (`eventflow/processing.py`, `add_history_features`) are
-causal summaries of the recent history — `window_shares`, `streaks`,
-`time_since`, `rows_since`, `gaps`, `expanding`, `sensors` — selected per
-model with `feature_groups` (default: none). Each group is an ablation unit;
-the future-mutation tests in `tests/` guarantee causality.
+**Inputs.** Every model is built on one per-event input frame
+(`eventflow/processing.py`, `build_inputs`), chosen by its `inputs`:
+`"raw"` (the event's own columns), `"lags"` (the last `n_lags` event
+identities) and `"history"` or any subset of the history feature groups
+(`window_shares`, `streaks`, `time_since`, `rows_since`, `gaps`, `expanding`,
+`sensors`) — e.g. `--params '{"inputs": ["raw", "lags", "history"]}'`.
+Each name is an ablation unit; the future-mutation tests in `tests/` guarantee
+causality.
 
 Model selection happens on validation only; the test labels are final
 evaluation, read only through `--score-test`. Runs are tracked to wandb

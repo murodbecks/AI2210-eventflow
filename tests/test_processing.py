@@ -4,10 +4,12 @@ import pytest
 from sklearn.exceptions import NotFittedError
 
 from eventflow.processing import (
-    HISTORY_FEATURE_GROUPS,
+    HISTORY_GROUPS,
     DataProcessor,
     add_expert_features,
     add_history_features,
+    build_inputs,
+    embedding_processor,
     get_categorical_column_names,
     get_numeric_column_names,
 )
@@ -195,7 +197,7 @@ class TestAddHistoryFeatures:
         assert add_history_features(df, groups=()).equals(df)
         only_streaks = add_history_features(df, groups=("streaks",))
         assert only_streaks.columns.tolist() == [*df.columns, "event_streak_len"]
-        assert list(HISTORY_FEATURE_GROUPS)  # the public registry
+        assert list(HISTORY_GROUPS)  # the public registry
         with pytest.raises(ValueError, match="Unknown history feature groups"):
             add_history_features(df, groups=("nope",))
 
@@ -426,3 +428,49 @@ def test_transform_validates_fitting_and_required_columns(train_df):
     processor.fit(train_df)
     with pytest.raises(ValueError, match="missing fitted feature columns"):
         processor.transform(train_df.drop(columns=["sensor"]))
+
+
+class TestBuildInputs:
+    """``build_inputs`` is the one input frame every model consumes."""
+
+    def test_raw_replaces_the_timestamp_by_the_gap(self):
+        frame = build_inputs(_history_df(), ("raw",))
+        s0 = frame[frame["sequence_id"] == "S0"]
+        assert {"position", "log_gap", "event_type", "load_reading"} <= set(frame)
+        assert {"sequence_id", "event_index"} <= set(frame)  # layout columns
+        assert not {"timestamp", "subsystem"} & set(frame)
+        assert s0["position"].tolist() == [0, 1, 2, 3]
+        assert np.allclose(s0["log_gap"], np.log1p([0.0, 1.0, 2.0, 3.0]))
+        assert "event_type" in get_categorical_column_names(frame)
+        assert embedding_processor().get_params()["categorical_encoder"] == "ordinal"
+
+    def test_lags(self):
+        frame = build_inputs(_history_df(), ("lags",), n_lags=2)
+        s0 = frame[frame["sequence_id"] == "S0"]
+        assert s0["event_lag_0"].tolist() == ["A", "A", "B", "A"]
+        assert s0["event_lag_1"].tolist() == ["START", "A", "A", "B"]
+        assert "position" not in frame and "load_reading" not in frame  # raw not asked
+
+    def test_history_groups(self):
+        frame = build_inputs(_history_df(), ("history",), window_sizes=(2,))
+        assert {"share_A_w2", "event_streak_len", "dt_last", "position"} <= set(frame)
+        only_gaps = build_inputs(_history_df(), ("raw", "gaps"), window_sizes=(2,))
+        assert "dt_last" in only_gaps and "share_A_w2" not in only_gaps
+        with pytest.raises(ValueError, match="Unknown inputs"):
+            build_inputs(_history_df(), ("raw", "nope"))
+
+    def test_row_order_preserved_and_causal(self):
+        df = _history_df()  # shuffled rows
+        options = {"n_lags": 2, "window_sizes": (2,)}
+        before = build_inputs(df, ("raw", "lags", "history"), **options)
+        assert before["sequence_id"].tolist() == df["sequence_id"].tolist()
+
+        future = (df["sequence_id"] == "S0") & (df["event_index"] >= 2)
+        mutated = df.copy()
+        mutated.loc[future, "event_type"] = "Z"
+        mutated.loc[future, "load_reading"] = 99.0
+        after = build_inputs(
+            mutated, ("raw", "lags", "history"), classes=["A", "B", "C"], **options
+        )
+        past = ((df["sequence_id"] == "S0") & (df["event_index"] < 2)).to_numpy()
+        pd.testing.assert_frame_equal(before[past], after[past])

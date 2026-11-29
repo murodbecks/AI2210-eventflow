@@ -5,8 +5,8 @@
 evaluation (:mod:`eventflow.evaluate`) — so notebooks, scripts, and cluster
 runs all share one protocol:
 
-    load -> group split by sequence_id -> optional DataProcessor ->
-    model.fit -> Log Loss report next to the spec baselines
+    load -> group split by sequence_id -> model.fit -> Log Loss report next
+    to the spec baselines
 
 Use it programmatically (:func:`run`) or from the CLI::
 
@@ -16,9 +16,9 @@ Use it programmatically (:func:`run`) or from the CLI::
         --params '{"n_lags": 8}' --name catboost_lag8
 
 The default mode is a validation experiment tracked to wandb (the experiment
-log: metrics, curves, and the full configuration under ``params`` /
-``framing``). ``--test`` switches to the final protocol: prepare the training
-and testing frames, fit on all training sequences, predict the test prefixes
+log: metrics, curves, and the model's full configuration under ``params``).
+``--test`` switches to the final protocol: prepare the training and testing
+frames, fit on all training sequences, predict the test prefixes
 (``results/predictions/<name>.csv``) and — only with the explicit
 ``--score-test`` — read the test labels and print the final Log Loss.
 """
@@ -48,7 +48,6 @@ from eventflow.modeling import (
     make_model,
     next_event_type,
 )
-from eventflow.processing import DataProcessor
 from eventflow.utils import (
     SEED,
     TEST_DATA_PATH,
@@ -60,16 +59,6 @@ from eventflow.utils import (
 )
 
 PREDICTIONS_DIR = Path("results/predictions")
-# Model attributes that define the framing; logged next to the model params so
-# a run's inputs (lags, position cutoff, feature groups, windows) are on record.
-FRAMING_ATTRIBUTES = (
-    "n_lags",
-    "lag_columns",
-    "min_position",
-    "context_only",
-    "feature_groups",
-    "window_sizes",
-)
 
 
 # --- data loading ---
@@ -83,22 +72,18 @@ def run(
     model: NextEventModel | None = None,
     df: pd.DataFrame | None = None,
     *,
-    processor: DataProcessor | None = None,
     n_val_sequences: int = 500,
     early_stop_fraction: float = 0.05,
     test_min_position: int = TEST_MIN_POSITION,
     seed: int = SEED,
 ) -> dict:
-    """One standard experiment: split -> (preprocess) -> fit -> report.
+    """One standard experiment: split -> fit -> report.
 
-    Splits whole sequences (no leakage), carves an early-stopping subset out
-    of the training side, optionally fits ``processor`` on training rows only
-    and applies it to every split (the processor must keep the framing
-    columns — ``sequence_id``, ``event_index``, ``timestamp``, ``event_type``;
-    configure :class:`~eventflow.processing.DataProcessor` with passthrough
-    options, e.g. ``categorical_encoder="none"``, to achieve that), fits
-    ``model`` (default: CatBoost), and reports its Log Loss next to the
-    marginal and previous-event baselines on identical rows.
+    Splits whole sequences (no leakage) and carves an early-stopping subset
+    out of the training side; models preprocess their own inputs, fitted on
+    the training split only. Fits ``model`` (default: CatBoost) and reports
+    its Log Loss next to the marginal and previous-event baselines on
+    identical rows.
 
     Returns ``{"model", "metrics", "baselines", "classes"}``.
     """
@@ -117,21 +102,6 @@ def run(
         "early_stop": df[df["sequence_id"].isin(early_stop_ids)],
         "val": df[df["sequence_id"].isin(val_ids)],
     }
-    if processor is not None:
-        # Fitted on training rows only — never on validation.
-        processor.fit(splits["train"])
-        splits = {name: processor.transform(frame) for name, frame in splits.items()}
-        for frame in splits.values():  # framing columns must survive
-            missing = {
-                "sequence_id",
-                "event_index",
-                "timestamp",
-                "event_type",
-            } - set(frame.columns)
-            if missing:
-                raise ValueError(
-                    f"processor dropped framing columns: {sorted(missing)}"
-                )
 
     classes = sorted(df["event_type"].unique().tolist())
     model = model if model is not None else CatBoostNextEvent()
@@ -198,16 +168,6 @@ def run_test(
 
 
 # --- tracking ---
-def framing(model: NextEventModel) -> dict:
-    """The model's framing knobs that its ``params`` does not already record."""
-    recorded = getattr(model, "params", {})
-    return {
-        key: getattr(model, key)
-        for key in FRAMING_ATTRIBUTES
-        if hasattr(model, key) and key not in recorded
-    }
-
-
 def tracker_start(name: str, config: dict):
     """Start a wandb run; degrade to no-op (warn once) when unavailable."""
     load_env()
@@ -256,7 +216,8 @@ def log_history(tracker, model: NextEventModel) -> None:
 
 
 def log_validation(tracker, result: dict) -> None:
-    """End-of-run validation report. Baselines stay in the local json only."""
+    """End-of-run validation report (baselines are not logged: run them as
+    their own tracked runs)."""
     if not tracker:
         return
     metrics = result["metrics"]
@@ -296,17 +257,6 @@ def log_features(tracker, model: NextEventModel) -> None:
             )
         }
     )
-
-
-def log_processor(tracker, model: NextEventModel) -> None:
-    """Record the model's fitted DataProcessor settings in the run config.
-
-    Informational only (wandb config panel, no charts): which imputer /
-    scaler / encoder a deep model used, straight from the fitted processor.
-    """
-    processor = getattr(model, "processor_", None)
-    if tracker and processor is not None:
-        tracker.config.update({"processor": processor.get_params()})
 
 
 # --- cli ---
@@ -353,8 +303,7 @@ def main(argv: list[str] | None = None) -> None:
         config = {
             "protocol": "test",
             "model": args.model,
-            "params": getattr(model, "params", {}),
-            "framing": framing(model),
+            "params": model.config,
             "seed": args.seed,
         }
         tracker = None if args.no_track else tracker_start(test_name, config)
@@ -376,7 +325,6 @@ def main(argv: list[str] | None = None) -> None:
         proba.to_csv(out, index_label="sequence_id")
         print(f"predictions for {len(proba)} test sequences -> {out}")
 
-        log_processor(tracker, model)
         if args.score_test:
             loss = score_test(proba)
             if tracker:
@@ -399,8 +347,7 @@ def main(argv: list[str] | None = None) -> None:
     config = {
         "protocol": "val",
         "model": args.model,
-        "params": getattr(model, "params", {}),
-        "framing": framing(model),
+        "params": model.config,
         "seed": args.seed,
         "n_val_sequences": args.n_val_sequences,
         "subsample": args.subsample,
@@ -431,7 +378,6 @@ def main(argv: list[str] | None = None) -> None:
         log_history(tracker, model)
     log_validation(tracker, result)
     log_features(tracker, model)
-    log_processor(tracker, model)
     if tracker:
         tracker.finish()
 

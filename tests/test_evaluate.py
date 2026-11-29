@@ -101,7 +101,7 @@ class TestTestSetPrediction:
 
         df = _chain_df(n_sequences=3)
         model = CatBoostNextEvent(
-            n_lags=3, min_position=0, iterations=10, learning_rate=0.3
+            n_lags=3, skip_first=0, iterations=10, learning_rate=0.3
         ).fit(df)
         full = model.predict_proba(df)
         last = (

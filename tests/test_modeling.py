@@ -16,7 +16,7 @@ from eventflow.modeling import (
     make_model,
     next_event_type,
 )
-from eventflow.processing import HISTORY_FEATURE_GROUPS
+from eventflow.processing import HISTORY_GROUPS
 
 FAST_PARAMS = {"iterations": 15, "learning_rate": 0.3}
 
@@ -95,7 +95,7 @@ class TestPreviousEventModel:
 
 class TestCatBoostNextEvent:
     def test_predict_proba_contract(self, event_df):
-        model = CatBoostNextEvent(min_position=0, **FAST_PARAMS).fit(event_df)
+        model = CatBoostNextEvent(skip_first=0, **FAST_PARAMS).fit(event_df)
         proba = model.predict_proba(event_df)
         assert isinstance(proba, pd.DataFrame)
         assert list(proba.columns) == model.classes_
@@ -105,32 +105,26 @@ class TestCatBoostNextEvent:
 
     def test_learns_deterministic_chain(self):
         df = _chain_df()
-        model = CatBoostNextEvent(n_lags=2, min_position=0, **FAST_PARAMS).fit(df)
+        model = CatBoostNextEvent(n_lags=2, skip_first=0, **FAST_PARAMS).fit(df)
         proba = model.predict_proba(df)
         after_a = proba[df["event_type"] == "A"]
         assert after_a["B"].mean() > 0.5
 
-    def test_default_uses_all_columns_and_context_only_does_not(self, event_df):
-        full = CatBoostNextEvent(min_position=0)._build_features(event_df)
-        assert "temperature_reading" in full.columns
-        assert "event_index" in full.columns
-        assert "sequence_id" not in full.columns
-
-        core = CatBoostNextEvent(min_position=0, context_only=True)._build_features(
-            event_df
+    def test_default_inputs_and_raw_only(self, event_df):
+        full = CatBoostNextEvent()._frame(event_df)
+        assert {"temperature_reading", "position", "log_gap", "event_lag_4"} <= set(
+            full
         )
-        assert "temperature_reading" not in core.columns
-        assert "subsystem" in core.columns
-        assert "event_lag_0" in core.columns
+        assert not {"sequence_id", "event_index", "timestamp", "subsystem"} & set(full)
 
-        fitted = CatBoostNextEvent(
-            min_position=0, context_only=True, **FAST_PARAMS
-        ).fit(event_df)
-        assert np.allclose(fitted.predict_proba(event_df).sum(axis=1), 1.0)
+        raw = CatBoostNextEvent(inputs=("raw",), skip_first=0, **FAST_PARAMS)
+        assert not any("_lag_" in column for column in raw._frame(event_df).columns)
+        assert np.allclose(raw.fit(event_df).predict_proba(event_df).sum(axis=1), 1.0)
+        assert raw.config["inputs"] == ["raw"]
 
     def test_causality_future_and_other_sequences(self, event_df):
         """Row t's prediction must not change when the future or neighbours do."""
-        model = CatBoostNextEvent(min_position=0, **FAST_PARAMS).fit(event_df)
+        model = CatBoostNextEvent(skip_first=0, **FAST_PARAMS).fit(event_df)
         assert_predictions_are_causal(model, event_df)
 
 
@@ -160,140 +154,66 @@ def assert_predictions_are_causal(model, event_df: pd.DataFrame) -> None:
 
 
 class TestHistoryFeatures:
-    """Feature groups flow through the shared snapshot (CatBoost and MLP)."""
+    """History feature groups are inputs: ``inputs=("raw", "lags", <groups>)``."""
 
-    GROUPS: ClassVar[dict] = {
-        "feature_groups": ("window_shares", "streaks"),
-        "window_sizes": (3,),
-    }
-
-    def test_snapshot_contains_selected_groups_only(self, event_df):
-        features = CatBoostNextEvent(min_position=0, **self.GROUPS)._build_features(
-            event_df
+    def test_selected_groups_only(self, event_df):
+        columns = (
+            CatBoostNextEvent(
+                inputs=("raw", "window_shares", "streaks"), window_sizes=(3,)
+            )
+            ._frame(event_df)
+            .columns
         )
-        assert {"share_A_w3", "share_C_w3", "event_streak_len"} <= set(features.columns)
-        assert "dt_last" not in features  # group not selected
+        assert {"share_A_w3", "share_C_w3", "event_streak_len"} <= set(columns)
+        assert "dt_last" not in columns  # group not selected
+        with pytest.raises(ValueError, match="Unknown inputs"):
+            CatBoostNextEvent(inputs=("raw", "nope"))._frame(event_df)
 
     def test_class_vocabulary_stays_pinned_after_fit(self, event_df):
-        model = CatBoostNextEvent(min_position=0, **self.GROUPS, **FAST_PARAMS).fit(
-            event_df
-        )
+        model = CatBoostNextEvent(
+            inputs=("raw", "window_shares"),
+            window_sizes=(3,),
+            skip_first=0,
+            **FAST_PARAMS,
+        ).fit(event_df)
         without_c = event_df[event_df["event_type"] != "C"]
         # The same per-class columns are built at predict time, even when a
         # class is absent from the frame being scored.
-        assert "share_C_w3" in model._build_features(without_c)
+        assert "share_C_w3" in model._frame(without_c)
         proba = model.predict_proba(without_c)
         assert list(proba.columns) == model.classes_
         assert np.allclose(proba.sum(axis=1), 1.0)
 
     def test_catboost_causality_with_all_groups(self, event_df):
         model = CatBoostNextEvent(
-            min_position=0, feature_groups=HISTORY_FEATURE_GROUPS, **FAST_PARAMS
+            inputs=("raw", "lags", *HISTORY_GROUPS), skip_first=0, **FAST_PARAMS
         ).fit(event_df)
         assert_predictions_are_causal(model, event_df)
 
-    def test_mlp_consumes_history_features(self, event_df):
+    def test_mlp_consumes_history_features_and_is_the_network(self, event_df):
         fast = {
-            "min_position": 0,
+            "skip_first": 0,
             "hidden": (16,),
             "epochs": 5,
             "patience": 5,
             "batch_size": 64,
             "lr": 0.01,
-            "feature_groups": HISTORY_FEATURE_GROUPS,
+            "inputs": ("raw", "lags", *HISTORY_GROUPS),
         }
         model = MLPNextEvent(**fast).fit(event_df)
         proba = model.predict_proba(event_df)
         assert list(proba.columns) == model.classes_
-        assert np.allclose(proba.sum(axis=1), 1.0)
         assert np.isfinite(proba.to_numpy()).all()
-
-
-class TestLagColumns:
-    """``lag_columns`` decides which per-event columns the snapshot lags."""
-
-    def test_default_lags_event_and_subsystem_only(self, event_df):
-        columns = CatBoostNextEvent(min_position=0)._build_features(event_df).columns
-        assert {"event_lag_0", "subsystem_lag_4"} <= set(columns)
-        assert not any(
-            c.startswith(("severity_lag", "load_reading_lag")) for c in columns
-        )
-
-    def test_any_per_event_column_can_be_lagged(self, event_df):
-        features = CatBoostNextEvent(
-            min_position=0,
-            n_lags=2,
-            lag_columns=("event_type", "severity", "operator_group", "load_reading"),
-        )._build_features(event_df)
-        assert "subsystem_lag_0" not in features
-        assert "event_lag_1" in features and "severity_lag_1" in features
-        # the first event of S0: string lags read START, numeric lags are NaN
-        first = features.loc[
-            event_df.index[
-                (event_df["sequence_id"] == "S0") & (event_df["event_index"] == 0)
-            ][0]
-        ]
-        assert first["operator_group_lag_1"] == "START"
-        assert np.isnan(first["load_reading_lag_1"])
-        second = features.loc[
-            event_df.index[
-                (event_df["sequence_id"] == "S0") & (event_df["event_index"] == 1)
-            ][0]
-        ]
-        assert (
-            second["severity_lag_1"]
-            == event_df.loc[
-                (event_df["sequence_id"] == "S0") & (event_df["event_index"] == 0),
-                "severity",
-            ].iloc[0]
-        )
-
-    def test_no_lags_and_absent_column(self, event_df):
-        builder = CatBoostNextEvent(min_position=0, n_lags=0)
-        assert not any("_lag_" in c for c in builder._build_features(event_df).columns)
-        # columns absent from the data are skipped (subsystem is optional)
-        columns = (
-            CatBoostNextEvent(min_position=0, lag_columns=("nope", "event_type"))
-            ._build_features(event_df)
-            .columns
-        )
-        assert "event_lag_0" in columns and not any(
-            c.startswith("nope") for c in columns
-        )
-
-    def test_causality_with_sensor_lags(self, event_df):
-        model = CatBoostNextEvent(
-            min_position=0,
-            n_lags=3,
-            lag_columns=(
-                "event_type",
-                "severity",
-                "load_reading",
-                "temperature_reading",
-            ),
-            **FAST_PARAMS,
-        ).fit(event_df)
-        assert_predictions_are_causal(model, event_df)
-
-    def test_mlp_consumes_extra_lags(self, event_df):
-        model = MLPNextEvent(
-            min_position=0,
-            hidden=(16,),
-            epochs=5,
-            patience=5,
-            batch_size=64,
-            lr=0.01,
-            n_lags=2,
-            lag_columns=("event_type", "severity", "load_reading"),
-        ).fit(event_df)
-        assert "severity_lag_1" in model.processor_.feature_columns_in_
-        assert np.allclose(model.predict_proba(event_df).sum(axis=1), 1.0)
+        assert np.allclose(proba.sum(axis=1), 1.0)
+        assert isinstance(model, torch.nn.Module)  # the model is the network
+        assert sum(parameter.numel() for parameter in model.parameters()) > 0
+        assert model.config["inputs"] == list(fast["inputs"])
 
 
 class TestDeepModels:
     # Tiny CPU training configs; the suite must not need a GPU.
     MLP_FAST: ClassVar[dict] = {
-        "min_position": 0,
+        "skip_first": 0,
         "hidden": (16,),
         "epochs": 30,
         "patience": 5,
@@ -350,7 +270,7 @@ def _mean_cost(model, df: pd.DataFrame) -> float:
 
 def _tiny(name: str, **overrides):
     """A tiny CPU configuration of a sequence model."""
-    fast = {"min_position": 0, "epochs": 3, "patience": 3, "batch_size": 4, "lr": 0.02}
+    fast = {"skip_first": 0, "epochs": 3, "patience": 3, "batch_size": 4, "lr": 0.02}
     small = (
         {"hidden": 8, "layers": 1, "emb_dim": 4}
         if name == "gru"
@@ -361,9 +281,9 @@ def _tiny(name: str, **overrides):
 
 SEQUENCE_MODELS = [
     ("gru", {}),
-    ("transformer", {"numeric": "linear"}),
-    ("transformer", {"numeric": "bins"}),
-    ("transformer", {"numeric": "patch"}),
+    ("transformer", {"numeric_tokens": "linear"}),
+    ("transformer", {"numeric_tokens": "bins"}),
+    ("transformer", {"numeric_tokens": "patch"}),
 ]
 
 
@@ -427,24 +347,22 @@ class TestSequenceModels:
 
     def test_history_features_reach_the_gru_input(self, event_df):
         raw = _tiny("gru").fit(event_df)
-        hybrid = _tiny("gru", feature_groups=("window_shares", "streaks")).fit(event_df)
+        hybrid = _tiny("gru", inputs=("raw", "window_shares", "streaks")).fit(event_df)
         assert "share_A_w10" in hybrid.processor_.feature_columns_in_
         assert "share_A_w10" not in raw.processor_.feature_columns_in_
         # per-class columns stay pinned when a class is absent at predict time
         without_c = event_df[event_df["event_type"] != "C"]
         assert np.allclose(hybrid.predict_proba(without_c).sum(axis=1), 1.0)
+        with pytest.raises(ValueError, match="lags"):
+            _tiny("gru", inputs=("raw", "lags"))
 
     def test_lags_and_features_reach_the_transformer_input(self, event_df):
-        columns = (
-            _tiny("transformer", n_lags=3, feature_groups=("window_shares",))
-            .fit(event_df)
-            .processor_.feature_columns_in_
-        )
-        assert {"event_lag_0", "event_lag_2", "subsystem_lag_2", "share_A_w10"} <= set(
-            columns
-        )
-        with pytest.raises(ValueError, match="numeric must be"):
-            _tiny("transformer", numeric="magic").fit(event_df)
+        model = _tiny("transformer", n_lags=3, inputs=("raw", "lags", "window_shares"))
+        columns = model.fit(event_df).processor_.feature_columns_in_
+        assert {"event_lag_0", "event_lag_2", "share_A_w10"} <= set(columns)
+        assert "n_lags" in model.config and "inputs" in model.config
+        with pytest.raises(ValueError, match="numeric_tokens must be"):
+            _tiny("transformer", numeric_tokens="magic")
 
     def test_transformer_without_lags_and_with_warmup_schedule(self, event_df):
         model = _tiny(

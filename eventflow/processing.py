@@ -104,8 +104,8 @@ SENSOR_COLUMNS: tuple[str, ...] = (
 )
 
 # History feature groups (see :func:`add_history_features`); each one is an
-# ablation unit that models select by name.
-HISTORY_FEATURE_GROUPS: tuple[str, ...] = (
+# ablation unit and an input name for :func:`build_inputs`.
+HISTORY_GROUPS: tuple[str, ...] = (
     "window_shares",
     "streaks",
     "time_since",
@@ -128,7 +128,7 @@ def _rolling(values, events: pd.DataFrame, window: int, stat: str):
 def add_history_features(
     df: pd.DataFrame,
     *,
-    groups: tuple[str, ...] | list[str] = HISTORY_FEATURE_GROUPS,
+    groups: tuple[str, ...] | list[str] = HISTORY_GROUPS,
     window_sizes: tuple[int, ...] = (10, 20, 50),
     classes: list[str] | None = None,
 ) -> pd.DataFrame:
@@ -150,7 +150,7 @@ def add_history_features(
     ``classes`` pins the per-class columns (pass the training classes at
     predict time); ``None`` derives them from ``df``.
     """
-    unknown = set(groups) - set(HISTORY_FEATURE_GROUPS)
+    unknown = set(groups) - set(HISTORY_GROUPS)
     if unknown:
         raise ValueError(f"Unknown history feature groups: {sorted(unknown)}")
     result = df.copy()
@@ -235,6 +235,99 @@ def add_history_features(
     # One positional 2-D assignment: index-agnostic (duplicate labels ok).
     result[features.columns.tolist()] = features.to_numpy()
     return result
+
+
+# The event's own categorical fields, as strings so they count as categories.
+# ``subsystem`` is left out: it is a function of ``event_type`` (EDA).
+EVENT_FIELDS: tuple[str, ...] = (
+    "event_type",
+    "severity",
+    "shift_code",
+    "operator_group",
+    "device_family",
+    "firmware_channel",
+)
+START_TOKEN = "START"  # a lag that reaches before the sequence starts
+LAYOUT_COLUMNS = [
+    "sequence_id",
+    "event_index",
+]  # kept for the sequence layout, never inputs
+
+
+def sorted_events(df: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
+    """The frame sorted by (sequence_id, event_index), plus the sort order."""
+    codes = pd.factorize(df["sequence_id"], sort=False)[0]
+    order = np.lexsort((df["event_index"].to_numpy(), codes))
+    return df.iloc[order], order
+
+
+def build_inputs(
+    df: pd.DataFrame,
+    inputs: tuple[str, ...] = ("raw", "lags"),
+    *,
+    n_lags: int = 5,
+    window_sizes: tuple[int, ...] = (10, 20, 50),
+    classes: list[str] | None = None,
+) -> pd.DataFrame:
+    """The per-event input frame every model consumes, aligned with ``df``'s rows.
+
+    ``inputs`` names what each row carries:
+
+    - ``"raw"``: the event's own columns — ``EVENT_FIELDS``, the sensors,
+      ``position`` (its ``event_index``) and ``log_gap`` (time since the
+      previous event; 0 for the first one). The raw ``timestamp`` is replaced
+      by the gap: an absolute time is an arbitrary per-sequence offset.
+    - ``"lags"``: ``event_lag_k``, the event identity ``k`` events back
+      (``START`` at the sequence start), for ``k < n_lags``.
+    - any history feature groups by name, or ``"history"`` for all of them
+      (:func:`add_history_features`, windows of ``window_sizes`` events).
+
+    ``sequence_id`` and ``event_index`` are kept for the sequence layout and
+    are never inputs.
+    """
+    names = set(inputs)
+    unknown = names - ({"raw", "lags", "history"} | set(HISTORY_GROUPS))
+    if unknown:
+        raise ValueError(f"Unknown inputs: {sorted(unknown)}")
+    groups = (
+        list(HISTORY_GROUPS)
+        if "history" in names
+        else [group for group in HISTORY_GROUPS if group in names]
+    )
+    work = (
+        add_history_features(
+            df, groups=groups, window_sizes=window_sizes, classes=classes
+        )
+        if groups
+        else df.copy()
+    )
+    columns: list[str] = []
+
+    if "raw" in names:
+        for column in EVENT_FIELDS:
+            if column in work:
+                work[column] = work[column].astype("string")
+                columns.append(column)
+        columns += [column for column in SENSOR_COLUMNS if column in work]
+        work["position"] = work["event_index"]
+        events, order = sorted_events(work)
+        gap = events.groupby("sequence_id", sort=False)["timestamp"].diff()
+        work["log_gap"] = np.log1p(
+            gap.clip(lower=0.0).fillna(0.0).to_numpy()[np.argsort(order)]
+        )
+        columns += ["position", "log_gap"]
+
+    if "lags" in names:
+        events, order = sorted_events(work)
+        lag = events.groupby("sequence_id", sort=False)["event_type"]
+        for k in range(n_lags):
+            values = np.empty(len(work), dtype=object)
+            values[order] = lag.shift(k).fillna(START_TOKEN).to_numpy()
+            work[f"event_lag_{k}"] = values
+            columns.append(f"event_lag_{k}")
+
+    columns += [column for column in work.columns if column not in df.columns]
+    return work[LAYOUT_COLUMNS + list(dict.fromkeys(columns))]
 
 
 def _normalize_missing_values(df: pd.DataFrame) -> pd.DataFrame:
@@ -528,3 +621,15 @@ class DataProcessor(BaseEstimator, TransformerMixin):
                 )
             )
         return np.asarray(names, dtype=object)
+
+
+def embedding_processor(**overrides) -> DataProcessor:
+    """Preprocessing for networks with ``nn.Embedding`` inputs: ordinal category
+    codes, median-imputed and z-scored numerics (fitted on training rows only)."""
+    return DataProcessor(
+        numerical_imputer="simple",
+        scaler="standard",
+        categorical_imputer="constant",
+        categorical_encoder="ordinal",
+        **overrides,
+    )

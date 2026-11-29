@@ -46,10 +46,10 @@ The codebase should stay **clear, concise, and hackable** — one obvious place 
 
 | Module | Role | Hard limits |
 |---|---|---|
-| `modeling.py` | Model classes only: `NextEventModel` interface (`fit`/`predict_proba` over raw histories), each model's own framing/lag **generation**, registry (`make_model`). | No metrics, no splits, no CLI, no data loading. Plain missing-value filling is NOT model code — it belongs to `processing.DataProcessor`. Model-specific glue is allowed only when it is part of generating the model's own features (e.g. the `START` token for missing lags). |
+| `modeling.py` | Model classes only: `NextEventModel` interface (`fit`/`predict_proba` over raw histories), the torch training loop, registry (`make_model`). The neural models are `nn.Module`s themselves. | No metrics, no splits, no CLI, no data loading, no feature generation: inputs come from `processing.build_inputs`, scaling/encoding from `processing.DataProcessor` (`_encode` is the one model-side adapter: category codes for `nn.Embedding`). |
 | `main.py` | The **only** entry point that trains: CLIs, data loading, split orchestration, fitting, validation reporting, and the final test protocol (`--test`, `--score-test`). | No metric implementations — import them from `evaluate`. |
 | `evaluate.py` | Evaluation **library** only: splits, Log Loss (and future accuracy/F1-style helpers), prediction formats (`predict_next_proba`), final test scoring (`score_test`). | Never fits a model, never loads datasets, no CLI. |
-| `processing.py` | Fitted, model-agnostic sklearn-style preprocessing (impute/scale/encode, expert features, causal history feature groups `add_history_features`). | No model knowledge — usable by any model via `main.py`. |
+| `processing.py` | All data processing: the per-event input frame (`build_inputs` — `raw` columns, `lags` of the event identity, `history` feature groups from `add_history_features`) and fitted, model-agnostic sklearn-style preprocessing (impute/scale/encode; `embedding_processor` preset). | No model knowledge — every model builds its inputs and fits its processor inside `fit`. |
 | `utils.py` | Generic constants/helpers only (seeds, paths, timestamps). | No model logic, no evaluation logic, no frame transformations. |
 
 - **No premature infrastructure.** No experiment trackers, YAML config systems, feature caches, or runner frameworks until a concrete need appears. A ~200-line module beats a 10-file package nobody can hold in their head.

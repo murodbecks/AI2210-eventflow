@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from eventflow.main import (
+    PRUNE_AFTER,
     SEARCH_SPACES,
     log_history,
     make_model,
@@ -122,6 +123,7 @@ class TestTuning:
         )
         assert np.isfinite(best["best_log_loss"])
         assert set(best["best_params"]) == set(SEARCH_SPACES["gru"])
+        assert isinstance(best["best_params"]["inputs"], tuple)  # real values
 
     def test_pruned_trial_stops_training_after_the_report(self, event_df):
         from optuna import TrialPruned
@@ -139,9 +141,61 @@ class TestTuning:
                 return len(self.reports) >= 2
 
         trial = PruneAfterTwoEpochs()
-        model = GRUNextEvent(skip_first=0, epochs=5, hidden=8, layers=1)
+        model = GRUNextEvent(skip_first=0, epochs=8, hidden=8, layers=1)
         with pytest.raises(TrialPruned):
             train(
                 model, "pruned", event_df, n_val_sequences=1, track=False, trial=trial
             )
-        assert [step for step, _ in trial.reports] == [1, 2]  # one report per epoch
+        # reported from PRUNE_AFTER on, one report per epoch, then pruned
+        assert [step for step, _ in trial.reports] == [PRUNE_AFTER, PRUNE_AFTER + 1]
+
+
+class TestProjectFlag:
+    def test_train_logs_to_the_requested_project(self, synth_factory, monkeypatch):
+        calls = []
+
+        def fake_tracker_start(name, config, group=None, project=None):
+            calls.append((name, group, project))
+
+        monkeypatch.setattr("eventflow.main.tracker_start", fake_tracker_start)
+        df = synth_factory(seed=1, n_sequences=4, length=100)  # long enough to score
+        train(
+            MarginalModel(),
+            "m",
+            df,
+            n_val_sequences=1,
+            track=True,
+            group="g",
+            project="eventflow-tuning",
+        )
+        assert calls == [("m", "g", "eventflow-tuning")]
+
+
+class TestTuningStorage:
+    @pytest.mark.parametrize("name", sorted(SEARCH_SPACES))
+    def test_categorical_choices_survive_persistent_storage(self, tmp_path, name):
+        """TPE models the parameters from trial 10 on: a sqlite round-trip must
+        not change the categorical choices (tuples become lists in JSON)."""
+        import optuna
+
+        space = SEARCH_SPACES[name]
+        study = optuna.create_study(
+            direction="minimize", storage=f"sqlite:///{tmp_path / 'tune.db'}"
+        )
+        study.optimize(lambda trial: float(len(suggest(trial, space))), n_trials=12)
+        assert all(trial.state.is_finished() for trial in study.trials)
+
+
+class TestCli:
+    def test_plain_validation_run_through_the_cli(self, synth_factory, monkeypatch):
+        """The CLI's plain-run path (not --tune, not --test) must reach train()."""
+        import eventflow.main as main_module
+
+        monkeypatch.setattr(
+            main_module,
+            "load_histories",
+            lambda: synth_factory(seed=3, n_sequences=6, length=100),
+        )
+        main_module.main(
+            ["--model", "marginal", "--no-track", "--n-val-sequences", "2"]
+        )

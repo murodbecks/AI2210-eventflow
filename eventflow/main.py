@@ -35,6 +35,7 @@ import time
 from pathlib import Path
 
 import pandas as pd
+import torch
 
 from eventflow.evaluate import (
     TEST_MIN_POSITION,
@@ -152,10 +153,12 @@ def train(
     seed: int = SEED,
     track: bool = True,
     group: str | None = None,
+    project: str = WANDB_PROJECT,
     trial=None,
 ) -> dict:
     """One validation run of ``model`` on ``df``: fit, report, and — when
-    ``track`` — log it to wandb as run ``name`` (in group ``group``).
+    ``track`` — log it to wandb as run ``name`` (in group ``group`` of
+    ``project``).
 
     With an Optuna ``trial``, the model's early-stopping loss is reported
     every epoch and the trial is pruned (``optuna.TrialPruned``) once it stays
@@ -181,9 +184,18 @@ def train(
                 "trial": None if trial is None else trial.number,
             },
             group=group,
+            project=project,
         )
     )
     epoch = 0
+    # A trial is judged on its early-stopping loss only once the learning-rate
+    # warm-up is over: a warm-up run looks bad early by design.
+    warmup_epochs = (
+        -(-model.epochs // 20)
+        if getattr(model, "schedule", "constant") == "warmup_cosine"
+        else 0
+    )
+    report_from = PRUNE_AFTER + warmup_epochs
 
     def sink(payload, step):
         """Streams the training curves to wandb; reports to a pruning trial."""
@@ -192,9 +204,10 @@ def train(
             tracker.log(payload, step=step)
         if trial is not None and "train/holdout_loss" in payload:
             epoch += 1
-            trial.report(payload["train/holdout_loss"], epoch)
-            if trial.should_prune():
-                raise TrialPruned
+            if epoch >= report_from:
+                trial.report(payload["train/holdout_loss"], epoch)
+                if trial.should_prune():
+                    raise TrialPruned
 
     print(f"training {name} on {df['sequence_id'].nunique()} sequences ...", flush=True)
     t0 = time.time()
@@ -209,6 +222,8 @@ def train(
         model.logger = None  # detach the sink; the fitted model stays tracker-free
         if tracker:
             tracker.finish()
+        if torch.cuda.is_available():  # hand the GPU memory back between trials
+            torch.cuda.empty_cache()
 
     metrics = {
         key: round(value, 4)
@@ -250,14 +265,16 @@ def run_test(
 
 
 # --- tracking ---
-def tracker_start(name: str, config: dict, group: str | None = None):
+def tracker_start(
+    name: str, config: dict, group: str | None = None, project: str = WANDB_PROJECT
+):
     """Start a wandb run; degrade to no-op (warn once) when unavailable."""
     load_env()
     try:
         import wandb
 
         return wandb.init(
-            project=WANDB_PROJECT,
+            project=project,
             entity=WANDB_ENTITY,
             name=name,
             group=group,
@@ -382,6 +399,7 @@ SEARCH_SPACES: dict[str, dict[str, tuple]] = {
         "weight_decay": (1e-7, 1e-1, "float_log"),
         "batch_size": (None, None, "categorical", [512, 1024, 4096, 16384]),
         "epochs": (15, 80, "int"),
+        "patience": (3, 15, "int"),
     },
     "gru": {
         "inputs": (None, None, "categorical", [("raw",), ("raw", "history")]),
@@ -395,6 +413,7 @@ SEARCH_SPACES: dict[str, dict[str, tuple]] = {
         "weight_decay": (1e-7, 1e-1, "float_log"),
         "batch_size": (None, None, "categorical", [16, 32, 64, 128, 256]),
         "epochs": (20, 80, "int"),
+        "patience": (3, 15, "int"),
         "schedule": (None, None, "categorical", ["constant", "warmup_cosine"]),
         "grad_clip": (None, None, "categorical", [0.0, 0.5, 1.0, 5.0]),
     },
@@ -411,6 +430,7 @@ SEARCH_SPACES: dict[str, dict[str, tuple]] = {
         "weight_decay": (1e-7, 1e-1, "float_log"),
         "batch_size": (None, None, "categorical", [16, 32, 64, 128]),
         "epochs": (15, 80, "int"),
+        "patience": (3, 15, "int"),
         "schedule": (None, None, "categorical", ["constant", "warmup_cosine"]),
         "grad_clip": (None, None, "categorical", [0.0, 1.0]),
         "numeric_tokens": (None, None, "categorical", ["linear", "patch", "bins"]),
@@ -431,7 +451,11 @@ def suggest(trial, space: dict[str, tuple]) -> dict:
         elif kind == "float_log":
             params[name] = trial.suggest_float(name, low, high, log=True)
         elif kind == "categorical":
-            params[name] = trial.suggest_categorical(name, choices[0])
+            # Sampled through their repr: Optuna's persistent storage only
+            # supports str/int/float/bool/None choices, not tuples.
+            keys = [repr(choice) for choice in choices[0]]
+            sampled = trial.suggest_categorical(name, keys)
+            params[name] = choices[0][keys.index(sampled)]
         else:
             raise ValueError(f"Unknown search kind {kind!r} for {name!r}")
     return params
@@ -447,6 +471,7 @@ def tune(
     storage: str | None = None,
     n_val_sequences: int = 500,
     track: bool = True,
+    project: str = WANDB_PROJECT,
     fixed: dict | None = None,
 ) -> dict:
     """Optuna search over ``SEARCH_SPACES[model_name]``: one validation run
@@ -467,6 +492,7 @@ def tune(
 
     def objective(trial) -> float:
         params = suggest(trial, SEARCH_SPACES[model_name]) | (fixed or {})
+        trial.set_user_attr("params", params)  # Optuna itself stores the keys
         metrics = train(
             make_model(model_name, **params),
             f"{study_name}-t{trial.number:02d}",
@@ -475,6 +501,7 @@ def tune(
             n_val_sequences=n_val_sequences,
             track=track,
             group=study_name,
+            project=project,
             trial=trial,
         )
         print(f"[trial {trial.number:02d}] log_loss={metrics['log_loss']:.4f} {params}")
@@ -488,13 +515,16 @@ def tune(
         storage=storage,
         load_if_exists=bool(storage),
     )
-    study.optimize(objective, n_trials=n_trials)
+    # Cluster GPUs are shared with other jobs on the node: an out-of-memory
+    # trial is recorded as failed and the search goes on.
+    study.optimize(objective, n_trials=n_trials, catch=(torch.cuda.OutOfMemoryError,))
     best = study.best_trial
-    print(f"[best] trial {best.number:02d}: log_loss={best.value:.4f} {best.params}")
+    best_params = best.user_attrs["params"]
+    print(f"[best] trial {best.number:02d}: log_loss={best.value:.4f} {best_params}")
     return {
         "best_trial": best.number,
         "best_log_loss": best.value,
-        "best_params": best.params,
+        "best_params": best_params,
     }
 
 
@@ -532,6 +562,11 @@ def main(argv: list[str] | None = None) -> None:
         help="skip wandb logging for this run",
     )
     parser.add_argument(
+        "--project",
+        default=WANDB_PROJECT,
+        help="wandb project to log to (e.g. eventflow-tuning for sweeps)",
+    )
+    parser.add_argument(
         "--test",
         action="store_true",
         help="final protocol: fit on all training sequences and predict the "
@@ -562,14 +597,14 @@ def main(argv: list[str] | None = None) -> None:
         if tracker:
             model.logger = lambda payload, step: tracker.log(payload, step=step)
 
-        train, test = load_histories(), pd.read_csv(TEST_DATA_PATH)
+        histories, test = load_histories(), pd.read_csv(TEST_DATA_PATH)
         print(
-            f"final protocol [{name}]: fitting on {train['sequence_id'].nunique()} "
+            f"final protocol [{name}]: fitting on {histories['sequence_id'].nunique()} "
             f"sequences, predicting {test['sequence_id'].nunique()} test prefixes ...",
             flush=True,
         )
         t0 = time.time()
-        proba = run_test(model, train, test, seed=args.seed)
+        proba = run_test(model, histories, test, seed=args.seed)
         print(f"done in {(time.time() - t0) / 60:.1f} min", flush=True)
 
         PREDICTIONS_DIR.mkdir(parents=True, exist_ok=True)
@@ -606,6 +641,7 @@ def main(argv: list[str] | None = None) -> None:
             storage=args.storage,
             n_val_sequences=args.n_val_sequences,
             track=not args.no_track,
+            project=args.project,
             fixed=json.loads(args.params),
         )
         return
@@ -617,6 +653,7 @@ def main(argv: list[str] | None = None) -> None:
         n_val_sequences=args.n_val_sequences,
         seed=args.seed,
         track=not args.no_track,
+        project=args.project,
     )
 
 

@@ -19,10 +19,19 @@ dependencies = [
     "seaborn>=0.13",
     "tqdm>=4.66",
     "pytz>=2026.6",
-    "wandb>=0.31.0",
-    "weave>=0.54.1",
     "catboost>=1.2.10",
-    "pyyaml>=6.0.3",
+    "wandb>=0.31.2",
+    "optuna>=5.1.0",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+  { index = "pytorch-cu124", marker = "sys_platform == 'linux'" },
 ]
 
 [dependency-groups]

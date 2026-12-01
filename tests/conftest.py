@@ -21,7 +21,7 @@ def make_event_df(
                     "event_type": SYNTHETIC_CLASSES[
                         rng.integers(0, len(SYNTHETIC_CLASSES))
                     ],
-                    "subsystem": ["Power", "Cooling", "Motor"][s],
+                    "subsystem": ["Power", "Cooling", "Motor"][s % 3],
                     "severity": int(rng.integers(0, 3)),
                     "shift_code": int(t % 2),
                     "operator_group": f"G{t % 2}",

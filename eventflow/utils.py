@@ -1,6 +1,7 @@
 import os
 import random
 from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 import pytz
@@ -18,54 +19,53 @@ TEST_LABELS_PATH = "data/eventflow_test_labels.csv"
 
 TARGET_COL = "event_type"
 
+WANDB_PROJECT = "eventflow-experimental"
+WANDB_ENTITY = "bayesed-AI2210-eventflow"
+
+
+def load_env(path: str | Path = ".env") -> dict[str, str]:
+    """Load simple KEY=VALUE pairs from a .env file into ``os.environ``.
+
+    Existing environment variables are never overwritten; values are never
+    printed or logged. Returns the parsed mapping (without echoing values).
+    """
+    env_path = Path(path)
+    if not env_path.exists():
+        return {}
+    values: dict[str, str] = {}
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key:
+            os.environ.setdefault(key, value)
+            values[key] = value
+    return values
+
 
 def set_seed(seed: int = SEED) -> None:
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     np.random.seed(seed)
 
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+    if torch is not None:
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
 
-    # Ensures deterministic behavior in PyTorch
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+        # Ensures deterministic behavior in PyTorch
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
 
     try:
         check_random_state(seed)
-    except Exception as exc:  # noqa: BLE001 - seeding must never crash a run
+    except Exception as exc:
         print(f"sklearn random state warning: {exc}")
 
     print(f"✅ All seeds set to {seed}. Reproducibility mode: ON")
-
-
-def resolve_thread_count(thread_count: int) -> int:
-    """Map ``-1`` to the CPUs this process may run on.
-
-    A library's own ``-1`` (CatBoost, torch) counts every core of the machine, which on a shared
-    Slurm node is far more than the job's allocation and makes parallel array
-    tasks fight over cores. The CPU affinity mask respects the allocation.
-    """
-    if thread_count != -1:
-        return thread_count
-    try:
-        return len(os.sched_getaffinity(0))
-    except AttributeError:  # not available on macOS / Windows
-        return -1
-
-
-def gpu_allocated() -> bool:
-    """Whether a visible GPU is ours to use.
-
-    Outside Slurm, anything visible is fair game. Inside a Slurm job, only
-    GPUs requested with ``--gres`` count: this cluster does not hide the
-    node's other GPUs, so a job without an allocation would otherwise borrow
-    one that belongs to someone else's job.
-    """
-    if "SLURM_JOB_ID" not in os.environ:
-        return True
-    return os.environ.get("SLURM_GPUS_ON_NODE", "0") not in ("", "0")
 
 
 def timestamp() -> str:

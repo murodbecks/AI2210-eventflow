@@ -1,18 +1,8 @@
 .zip
 data/*.csv
-data/cache/
-
-# experiment tracking artifacts
-wandb/
-weave/
-.weave/
-results/*.pkl
-catboost_info/
-
-# machine-local env helper (GPU torch pin; each machine keeps its own)
-scripts/local-sync.sh
 
 playground.ipynb
+assets/*.html
 
 # agents
 .opencode/
@@ -32,6 +22,8 @@ __pycache__/
 *$py.class
 .pytest_cache/
 .ruff_cache/
+catboost_info/
+wandb/
 
 # Environments
 .env
@@ -42,9 +34,3 @@ venv/
 ENV/
 env.bak/
 venv.bak/
-# trained models and test-set predictions (regenerate with scripts/train_final.py)
-/models/
-results/predictions/
-
-# Slurm job logs
-logs/

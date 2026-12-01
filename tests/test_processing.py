@@ -459,6 +459,16 @@ class TestBuildInputs:
         with pytest.raises(ValueError, match="Unknown inputs"):
             build_inputs(_history_df(), ("raw", "nope"))
 
+    def test_history_shorthand_skips_sensors_only_without_sensor_columns(self):
+        no_sensors = _history_df().drop(columns=["load_reading"])
+        frame = build_inputs(no_sensors, ("history",), window_sizes=(2,))
+        assert "share_A_w2" in frame and "n_real_w2" not in frame
+        assert "n_real_w2" in build_inputs(
+            _history_df(), ("history",), window_sizes=(2,)
+        )
+        with pytest.raises(ValueError, match="no sensor columns"):
+            build_inputs(no_sensors, ("sensors",))
+
     def test_row_order_preserved_and_causal(self):
         df = _history_df()  # shuffled rows
         options = {"n_lags": 2, "window_sizes": (2,)}

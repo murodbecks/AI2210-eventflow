@@ -346,7 +346,7 @@ class TestSequenceModels:
         assert _mean_cost(model, df) < 0.3 < np.log(3)
 
     def test_history_features_reach_the_gru_input(self, event_df):
-        raw = _tiny("gru").fit(event_df)
+        raw = _tiny("gru", inputs=("raw",)).fit(event_df)
         hybrid = _tiny("gru", inputs=("raw", "window_shares", "streaks")).fit(event_df)
         assert "share_A_w10" in hybrid.processor_.feature_columns_in_
         assert "share_A_w10" not in raw.processor_.feature_columns_in_

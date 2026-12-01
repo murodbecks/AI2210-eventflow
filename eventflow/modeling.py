@@ -143,9 +143,9 @@ class PreviousEventModel(NextEventModel):
 class CatBoostNextEvent(NextEventModel):
     """Gradient-boosted trees (CatBoost) over the per-event input frame.
 
-    ``inputs`` selects the frame (default: the event's own columns plus the
-    identities of the last ``n_lags`` events; see
-    :func:`eventflow.processing.build_inputs`). ``MultiClass`` loss *is*
+    ``inputs`` selects the frame (default: the event's own columns, the
+    identities of the last ``n_lags`` events and every history feature group;
+    see :func:`eventflow.processing.build_inputs`). ``MultiClass`` loss *is*
     multiclass Log Loss, the project metric, and CatBoost handles NaN and
     categorical splits natively, so the frame goes in as built. The first
     ``skip_first`` events of a sequence are context only. Extra keyword
@@ -154,7 +154,7 @@ class CatBoostNextEvent(NextEventModel):
 
     def __init__(
         self,
-        inputs: tuple[str, ...] = ("raw", "lags"),
+        inputs: tuple[str, ...] = ("raw", "lags", "history"),
         n_lags: int = 5,
         window_sizes: tuple[int, ...] = (10, 20, 50),
         skip_first: int = 50,
@@ -413,7 +413,7 @@ class MLPNextEvent(NextEventModel, nn.Module):
 
     def __init__(
         self,
-        inputs: tuple[str, ...] = ("raw", "lags"),
+        inputs: tuple[str, ...] = ("raw", "lags", "history"),
         n_lags: int = 5,
         window_sizes: tuple[int, ...] = (10, 20, 50),
         skip_first: int = 50,
@@ -733,13 +733,14 @@ class _SequenceModel(NextEventModel, nn.Module):
 class GRUNextEvent(_SequenceModel):
     """GRU over the event sequence: one causal pass per sequence.
 
-    Step ``t`` reads the event's ``inputs`` row (default: its own columns).
+    Step ``t`` reads the event's ``inputs`` row (default: its own columns plus
+    every history feature group).
     The recurrent state carries the whole history, so ``"lags"`` do not apply.
     """
 
     def __init__(
         self,
-        inputs: tuple[str, ...] = ("raw",),
+        inputs: tuple[str, ...] = ("raw", "history"),
         window_sizes: tuple[int, ...] = (10, 20, 50),
         skip_first: int = 50,
         hidden: int = 128,
@@ -834,7 +835,7 @@ class TransformerNextEvent(_SequenceModel):
 
     def __init__(
         self,
-        inputs: tuple[str, ...] = ("raw", "lags"),
+        inputs: tuple[str, ...] = ("raw", "lags", "history"),
         n_lags: int = 5,
         window_sizes: tuple[int, ...] = (10, 20, 50),
         skip_first: int = 50,

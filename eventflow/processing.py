@@ -280,7 +280,8 @@ def build_inputs(
     - ``"lags"``: ``event_lag_k``, the event identity ``k`` events back
       (``START`` at the sequence start), for ``k < n_lags``.
     - any history feature groups by name, or ``"history"`` for all of them
-      (:func:`add_history_features`, windows of ``window_sizes`` events).
+      (:func:`add_history_features`, windows of ``window_sizes`` events;
+      ``"history"`` skips ``sensors`` when ``df`` has no sensor columns).
 
     ``sequence_id`` and ``event_index`` are kept for the sequence layout and
     are never inputs.
@@ -289,11 +290,11 @@ def build_inputs(
     unknown = names - ({"raw", "lags", "history"} | set(HISTORY_GROUPS))
     if unknown:
         raise ValueError(f"Unknown inputs: {sorted(unknown)}")
-    groups = (
-        list(HISTORY_GROUPS)
-        if "history" in names
-        else [group for group in HISTORY_GROUPS if group in names]
-    )
+    if "history" in names:  # every group the data supports
+        has_sensors = any(column in df for column in SENSOR_COLUMNS)
+        groups = [g for g in HISTORY_GROUPS if g != "sensors" or has_sensors]
+    else:
+        groups = [group for group in HISTORY_GROUPS if group in names]
     work = (
         add_history_features(
             df, groups=groups, window_sizes=window_sizes, classes=classes

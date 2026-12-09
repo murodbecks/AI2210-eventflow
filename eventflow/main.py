@@ -1,37 +1,40 @@
 """Training entry point: one place that composes the whole pipeline.
 
-``main.py`` ties together every stage — data loading, optional preprocessing
-(:mod:`eventflow.processing`), models (:mod:`eventflow.modeling`), and
-evaluation (:mod:`eventflow.evaluate`) — so notebooks, scripts, and cluster
-runs all share one protocol:
+``main.py`` ties together data loading, models (:mod:`eventflow.modeling`),
+evaluation (:mod:`eventflow.evaluate`) and wandb tracking, so notebooks,
+scripts and cluster runs share one protocol::
 
-    load -> group split by sequence_id -> model.fit -> Log Loss report next
-    to the spec baselines
+    load -> split whole sequences -> model.fit -> Log Loss report
 
-Use it programmatically (:func:`run`, :func:`train`, :func:`tune`) or from the CLI::
+Use it programmatically or from the CLI::
 
-    uv run python -m eventflow.main --model catboost
-    uv run python -m eventflow.main --model marginal --subsample 500
-    uv run python -m eventflow.main --model catboost \
-        --params '{"n_lags": 8}' --name catboost_lag8
+    uv run python -m eventflow.main --model catboost                      # validation run
+    uv run python -m eventflow.main --model marginal --subsample 500 --n-val-sequences 50
+    uv run python -m eventflow.main --model catboost --params '{"n_lags": 8}' --name catboost_lag8
     uv run python -m eventflow.main --model gru --tune 30 --name gru-tune-00
+    uv run python -m eventflow.main --model transformer --rollout 30 \\
+        --params '{"inputs": ["lags", "window_shares", "streaks"]}' --name transformer-gen
+    uv run python -m eventflow.main --model catboost --test               # final: test predictions
+    uv run python -m eventflow.main --model catboost --test --score-test  # + final test Log Loss
 
-The default mode is a validation experiment tracked to wandb (the experiment
-log: metrics, curves, and the model's full configuration under ``params``).
-``--tune N`` replaces the single run by an Optuna search of ``N`` trials over
-the model's :data:`SEARCH_SPACES` entry, each trial a wandb run. ``--test``
-switches to the final protocol: prepare the training and testing frames, fit
-on all training sequences, predict the test prefixes
-(``results/predictions/<name>.csv``) and — only with the explicit
-``--score-test`` — read the test labels and print the final Log Loss.
+Every run is tracked to wandb — the experiment log: curves, metrics and the
+model's configuration — unless ``--no-track`` is given. Four protocols:
+
+- :func:`train` — one validation run: fit on the training split, report Log
+  Loss on the held-out split.
+- :func:`tune` — an Optuna search over ``SEARCH_SPACES``, each trial one run.
+- :func:`generate` — a validation run plus the rollout analysis on its
+  held-out prefixes (``--rollout``).
+- :func:`predict_test` — the final protocol: fit on all training sequences and
+  predict the test prefixes. The test labels are read only with ``--score-test``.
 """
 
 from __future__ import annotations
 
 import argparse
-import itertools
 import json
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pandas as pd
@@ -52,9 +55,17 @@ from eventflow.modeling import (
     make_model,
     next_event_type,
 )
+from eventflow.rollout import (
+    check_rollable,
+    example_table,
+    generation_diagnostics,
+    rollout,
+    split_prefixes,
+)
 from eventflow.utils import (
     SEED,
     TEST_DATA_PATH,
+    TEST_LABELS_PATH,
     TRAIN_DATA_PATH,
     WANDB_ENTITY,
     WANDB_PROJECT,
@@ -72,6 +83,27 @@ def load_histories(path: str | Path | None = None) -> pd.DataFrame:
 
 
 # --- validation experiment ---
+def split_frames(
+    df: pd.DataFrame,
+    n_val_sequences: int = 500,
+    early_stop_fraction: float = 0.05,
+    seed: int = SEED,
+) -> dict[str, pd.DataFrame]:
+    """The standard split: three disjoint sets of whole sequences — ``train``,
+    ``early_stop`` (drives early stopping; carved out of the training side)
+    and ``val`` (only ever scored)."""
+    train_ids, val_ids = split_sequences(df["sequence_id"], n_val_sequences, seed)
+    n_early_stop = max(1, int(early_stop_fraction * len(train_ids)))
+    fit_ids, early_stop_ids = split_sequences(
+        pd.Series(train_ids), n_early_stop, seed + 1
+    )
+    return {
+        "train": df[df["sequence_id"].isin(fit_ids)],
+        "early_stop": df[df["sequence_id"].isin(early_stop_ids)],
+        "val": df[df["sequence_id"].isin(val_ids)],
+    }
+
+
 def run(
     model: NextEventModel | None = None,
     df: pd.DataFrame | None = None,
@@ -83,161 +115,48 @@ def run(
 ) -> dict:
     """One standard experiment: split -> fit -> report.
 
-    Splits whole sequences (no leakage) and carves an early-stopping subset
-    out of the training side; models preprocess their own inputs, fitted on
-    the training split only. Fits ``model`` (default: CatBoost) and reports
-    its Log Loss next to the marginal and previous-event baselines on
-    identical rows.
+    Whole sequences go to the train, early-stop and validation sets (no
+    leakage); the model preprocesses its own inputs, fitted on the training
+    split only. Fits ``model`` (default: CatBoost) and reports its Log Loss
+    next to the marginal and previous-event baselines on identical rows.
 
-    Returns ``{"model", "metrics", "baselines", "classes"}``.
+    Returns ``{"model", "metrics", "baselines", "classes", "splits"}``.
     """
     if df is None:
         df = load_histories()
     set_seed(seed)
-
-    train_ids, val_ids = split_sequences(df["sequence_id"], n_val_sequences, seed)
-    n_early_stop = max(1, int(early_stop_fraction * len(train_ids)))
-    fit_ids, early_stop_ids = split_sequences(
-        pd.Series(train_ids), n_early_stop, seed + 1
+    splits = split_frames(
+        df, n_val_sequences, early_stop_fraction=early_stop_fraction, seed=seed
     )
-
-    splits = {
-        "train": df[df["sequence_id"].isin(fit_ids)],
-        "early_stop": df[df["sequence_id"].isin(early_stop_ids)],
-        "val": df[df["sequence_id"].isin(val_ids)],
-    }
-
+    val = splits["val"].reset_index(drop=True)
     classes = sorted(df["event_type"].unique().tolist())
     model = model if model is not None else CatBoostNextEvent()
     model.fit(splits["train"], eval_histories=splits["early_stop"])
 
-    y_val = next_event_type(splits["val"])
-    proba = model.predict_proba(splits["val"])
-    positions = splits["val"]["event_index"].reset_index(drop=True).to_numpy()
-    seq_val = splits["val"]["sequence_id"].to_numpy()
-    proba, y_val = proba.reset_index(drop=True), y_val.reset_index(drop=True)
-    report_kwargs = {
-        "sequence_ids": seq_val,
-        "positions": positions,
+    y_val = next_event_type(val)
+    rows = {
+        "sequence_ids": val["sequence_id"],
+        "positions": val["event_index"],
         "test_min_position": test_min_position,
     }
 
-    metrics = validation_report(y_val, proba, classes, **report_kwargs)
-    baselines = {}
-    for name, baseline in (
-        ("marginal", MarginalModel()),
-        ("previous_event", PreviousEventModel()),
-    ):
-        baseline.fit(splits["train"])
-        baselines[name] = validation_report(
-            y_val,
-            baseline.predict_proba(splits["val"]).reset_index(drop=True),
-            classes,
-            **report_kwargs,
-        )
+    def report(fitted: NextEventModel) -> dict:
+        proba = fitted.predict_proba(val).reset_index(drop=True)
+        return validation_report(y_val, proba, classes, **rows)
 
+    baselines = {"marginal": MarginalModel(), "previous_event": PreviousEventModel()}
     return {
         "model": model,
-        "metrics": metrics,
-        "baselines": baselines,
+        "metrics": report(model),
+        "baselines": {
+            name: report(baseline.fit(splits["train"]))
+            for name, baseline in baselines.items()
+        },
         "classes": classes,
+        "splits": splits,
     }
 
 
-def train(
-    model: NextEventModel,
-    name: str,
-    df: pd.DataFrame,
-    *,
-    n_val_sequences: int = 500,
-    seed: int = SEED,
-    track: bool = True,
-    group: str | None = None,
-    project: str = WANDB_PROJECT,
-    trial=None,
-) -> dict:
-    """One validation run of ``model`` on ``df``: fit, report, and — when
-    ``track`` — log it to wandb as run ``name`` (in group ``group`` of
-    ``project``).
-
-    With an Optuna ``trial``, the model's early-stopping loss is reported
-    every epoch and the trial is pruned (``optuna.TrialPruned``) once it stays
-    clearly worse than the median trial. Returns the validation metrics.
-    """
-    if trial is not None:
-        from optuna import TrialPruned  # optuna stays optional for plain runs
-
-    tracker = (
-        None
-        if not track
-        else tracker_start(
-            name,
-            {
-                "protocol": "val",
-                "model": type(model).__name__,
-                "params": model.config,
-                "seed": seed,
-                "n_val_sequences": n_val_sequences,
-                "n_sequences": int(df["sequence_id"].nunique()),
-                "n_rows": len(df),
-                "study": group,
-                "trial": None if trial is None else trial.number,
-            },
-            group=group,
-            project=project,
-        )
-    )
-    epoch = 0
-    # A trial is judged on its early-stopping loss only once the learning-rate
-    # warm-up is over: a warm-up run looks bad early by design.
-    warmup_epochs = (
-        -(-model.epochs // 20)
-        if getattr(model, "schedule", "constant") == "warmup_cosine"
-        else 0
-    )
-    report_from = PRUNE_AFTER + warmup_epochs
-
-    def sink(payload, step):
-        """Streams the training curves to wandb; reports to a pruning trial."""
-        nonlocal epoch
-        if tracker:
-            tracker.log(payload, step=step)
-        if trial is not None and "train/holdout_loss" in payload:
-            epoch += 1
-            if epoch >= report_from:
-                trial.report(payload["train/holdout_loss"], epoch)
-                if trial.should_prune():
-                    raise TrialPruned
-
-    print(f"training {name} on {df['sequence_id'].nunique()} sequences ...", flush=True)
-    t0 = time.time()
-    model.logger = sink
-    try:
-        result = run(model, df=df, n_val_sequences=n_val_sequences, seed=seed)
-        if not getattr(model, "history_live_", False):
-            log_history(tracker, model)  # models that do not stream live (CatBoost)
-        log_validation(tracker, result)
-        log_features(tracker, model)
-    finally:
-        model.logger = None  # detach the sink; the fitted model stays tracker-free
-        if tracker:
-            tracker.finish()
-        if torch.cuda.is_available():  # hand the GPU memory back between trials
-            torch.cuda.empty_cache()
-
-    metrics = {
-        key: round(value, 4)
-        for key, value in result["metrics"].items()
-        if key != "per_class_cost"
-    }
-    print(f"{name} ({(time.time() - t0) / 60:.1f} min): {json.dumps(metrics)}")
-    print(
-        f"previous-event baseline: {result['baselines']['previous_event']['log_loss']:.4f}"
-    )
-    return metrics
-
-
-# --- final test protocol ---
 def run_test(
     model: NextEventModel,
     train: pd.DataFrame,
@@ -246,7 +165,7 @@ def run_test(
     early_stop_fraction: float = 0.05,
     seed: int = SEED,
 ) -> pd.DataFrame:
-    """Final protocol: fit on ALL training sequences, predict the test prefixes.
+    """Fit on ALL training sequences, predict the test prefixes.
 
     Early stopping still uses a small training-side subset (never the test
     data). Returns the submission-format probabilities from
@@ -268,7 +187,7 @@ def run_test(
 def tracker_start(
     name: str, config: dict, group: str | None = None, project: str = WANDB_PROJECT
 ):
-    """Start a wandb run; degrade to no-op (warn once) when unavailable."""
+    """Start a wandb run; without wandb (no key, no network) carry on untracked."""
     load_env()
     try:
         import wandb
@@ -281,45 +200,106 @@ def tracker_start(
             config=config,
             reinit="finish_previous",
         )
-    except Exception as exc:  # tracking must never block training
+    except Exception as exc:  # noqa: BLE001 -- tracking must never block training
         print(f"wandb unavailable ({exc}); continuing untracked.")
         return None
 
 
-def log_history(tracker, model: NextEventModel) -> None:
-    """Replay step curves: train/loss and train/holdout_loss.
+@contextmanager
+def tracked(
+    model: NextEventModel,
+    name: str,
+    config: dict,
+    *,
+    track: bool = True,
+    project: str = WANDB_PROJECT,
+    group: str | None = None,
+    trial=None,
+):
+    """A wandb run that lasts for the ``with`` block, with ``model`` streaming
+    its training curves into it. The block gets the tracker — ``None`` when
+    ``track`` is off or wandb is unavailable.
 
-    Two history layouts are supported: per-index series (boosted trees, one
-    value per iteration) and per-batch trains with epoch-boundary holdout
-    marks (``holdout_steps``, neural models). All events are replayed in one
-    monotonically increasing pass — wandb silently drops out-of-order steps.
-    Skipped entirely when live logging already streamed the same values.
+    Under Optuna (``trial``) the model's early-stopping loss is reported every
+    epoch, and the trial is pruned once it stays clearly worse than the median
+    trial. The run is finished and the model left clean however the block ends.
     """
-    history = getattr(model, "history_", None)
-    if not tracker or not history:
-        return
-    train = history.get("train", [])
-    holdout = history.get("holdout", [])
-    steps = history.get("holdout_steps")
-    events = [(step, "train/loss", loss) for step, loss in enumerate(train)]
-    if steps is None:
-        events += [
-            (step, "train/holdout_loss", loss) for step, loss in enumerate(holdout)
-        ]
-    else:
-        events += [
-            (step, "train/holdout_loss", loss) for step, loss in zip(steps, holdout)
-        ]
-    events.sort(key=lambda event: event[0])
-    for step, group in itertools.groupby(events, key=lambda event: event[0]):
-        tracker.log({key: value for _, key, value in group}, step=step)
+    tracker = (
+        tracker_start(name, config, group=group, project=project) if track else None
+    )
+    if trial is not None:
+        from optuna import TrialPruned  # optuna stays optional for plain runs
+
+    epoch = 0
+    # A trial is judged only once the learning-rate warm-up is over: a warm-up
+    # run looks bad early by design.
+    report_from = PRUNE_AFTER + (
+        -(-getattr(model, "epochs", 0) // 20)
+        if getattr(model, "schedule", "constant") == "warmup_cosine"
+        else 0
+    )
+
+    def sink(payload, step):
+        nonlocal epoch
+        if tracker:
+            tracker.log(payload, step=step)
+        if trial is not None and "train/holdout_loss" in payload:
+            epoch += 1
+            if epoch >= report_from:
+                trial.report(payload["train/holdout_loss"], epoch)
+                if trial.should_prune():
+                    raise TrialPruned
+
+    model.logger = sink
+    try:
+        yield tracker
+    finally:
+        model.logger = None  # detach the sink; the fitted model stays tracker-free
+        if tracker:
+            tracker.finish()
+        if torch.cuda.is_available():  # hand the GPU memory back between trials
+            torch.cuda.empty_cache()
 
 
-def log_validation(tracker, result: dict) -> None:
-    """End-of-run validation report (baselines are not logged: run them as
-    their own tracked runs)."""
+def run_config(
+    model: NextEventModel,
+    df: pd.DataFrame,
+    n_val_sequences: int,
+    seed: int,
+    group: str | None = None,
+    trial=None,
+) -> dict:
+    """What a validation run records about itself (the wandb ``config``)."""
+    return {
+        "protocol": "val",
+        "model": type(model).__name__,
+        "params": model.config,
+        "seed": seed,
+        "n_val_sequences": n_val_sequences,
+        "n_sequences": int(df["sequence_id"].nunique()),
+        "n_rows": len(df),
+        "study": group,
+        "trial": None if trial is None else trial.number,
+    }
+
+
+def log_run(tracker, model: NextEventModel, result: dict) -> None:
+    """Log a finished validation run: its training curves (replayed from
+    ``history_`` for models that cannot stream them, like CatBoost), the
+    validation report with its per-class costs, and — for models that have
+    them — the feature importances."""
     if not tracker:
         return
+    if not getattr(model, "history_live_", False):
+        history = getattr(model, "history_", {})
+        curves: dict[int, dict] = {}  # one payload per step, in step order
+        for step, loss in enumerate(history.get("train", [])):
+            curves.setdefault(step, {})["train/loss"] = loss
+        marks = history.get("holdout_steps", range(len(history.get("holdout", []))))
+        for step, loss in zip(marks, history.get("holdout", [])):
+            curves.setdefault(step, {})["train/holdout_loss"] = loss
+        for step in sorted(curves):
+            tracker.log(curves[step], step=step)
     metrics = result["metrics"]
     tracker.log(
         {
@@ -327,36 +307,186 @@ def log_validation(tracker, result: dict) -> None:
             "val/log_loss_last": metrics.get("log_loss_last"),
             "val/accuracy": metrics["accuracy"],
             "val/f1_macro": metrics["f1_macro"],
+            **{
+                f"features/class_cost_{cls}": cost
+                for cls, cost in metrics["per_class_cost"].items()
+            },
         }
     )
-    tracker.log(
-        {
-            f"features/class_cost_{cls}": cost
-            for cls, cost in metrics["per_class_cost"].items()
-        }
-    )
+    if hasattr(model, "feature_importance"):
+        import wandb
+
+        top = model.feature_importance().head(20)
+        table = wandb.Table(
+            columns=["feature", "importance"],
+            data=[(feature, round(float(value), 3)) for feature, value in top.items()],
+        )
+        tracker.log(
+            {
+                "features/importance": wandb.plot.bar(
+                    table, "feature", "importance", title="feature importance"
+                )
+            }
+        )
 
 
-def log_features(tracker, model: NextEventModel) -> None:
-    """features/importance bar chart for models that expose importances."""
-    if not tracker or not hasattr(model, "feature_importance"):
-        return
-    import wandb
+# --- protocols ---
+def report_run(name: str, started: float, result: dict) -> dict:
+    """Print a finished run's validation numbers and return them, rounded."""
+    metrics = {
+        key: round(value, 4)
+        for key, value in result["metrics"].items()
+        if key != "per_class_cost"
+    }
+    print(f"{name} ({(time.time() - started) / 60:.1f} min): {json.dumps(metrics)}")
+    print(
+        f"previous-event baseline: {result['baselines']['previous_event']['log_loss']:.4f}"
+    )
+    return metrics
 
-    importance = model.feature_importance().head(20)
-    table = wandb.Table(
-        columns=["feature", "importance"],
-        data=[
-            (feature, round(float(value), 3)) for feature, value in importance.items()
-        ],
+
+def train(
+    model: NextEventModel,
+    name: str,
+    df: pd.DataFrame,
+    *,
+    n_val_sequences: int = 500,
+    seed: int = SEED,
+    track: bool = True,
+    group: str | None = None,
+    project: str = WANDB_PROJECT,
+    trial=None,
+) -> dict:
+    """One validation run of ``model`` on ``df``: fit, report, and — when
+    ``track`` — log it to wandb as run ``name`` (in group ``group`` of
+    ``project``). Returns the validation metrics.
+    """
+    config = run_config(model, df, n_val_sequences, seed, group=group, trial=trial)
+    print(f"training {name} on {df['sequence_id'].nunique()} sequences ...", flush=True)
+    started = time.time()
+    with tracked(
+        model, name, config, track=track, project=project, group=group, trial=trial
+    ) as tracker:
+        result = run(model, df=df, n_val_sequences=n_val_sequences, seed=seed)
+        log_run(tracker, model, result)
+    return report_run(name, started, result)
+
+
+def predict_test(
+    model: NextEventModel,
+    name: str,
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    *,
+    score: bool = False,
+    labels_path: str | Path = TEST_LABELS_PATH,
+    seed: int = SEED,
+    track: bool = True,
+    project: str = WANDB_PROJECT,
+) -> dict:
+    """The final protocol: fit on all training sequences, predict the test
+    prefixes, write ``results/predictions/<name>-test.csv``.
+
+    With ``score`` the test labels are read for the final Log Loss
+    (``test/log_loss`` in wandb) — final evaluation only, never a decision.
+    Returns ``{"path", "log_loss"}``; ``log_loss`` is ``None`` unless scored.
+    """
+    config = {
+        "protocol": "test",
+        "model": type(model).__name__,
+        "params": model.config,
+        "seed": seed,
+    }
+    print(
+        f"final protocol [{name}]: fitting on {train['sequence_id'].nunique()} "
+        f"sequences, predicting {test['sequence_id'].nunique()} test prefixes ...",
+        flush=True,
     )
-    tracker.log(
-        {
-            "features/importance": wandb.plot.bar(
-                table, "feature", "importance", title="feature importance"
-            )
-        }
+    started, loss = time.time(), None
+    with tracked(
+        model, f"{name}-test", config, track=track, project=project
+    ) as tracker:
+        proba = run_test(model, train, test, seed=seed)
+        if score:
+            loss = score_test(proba, labels_path)
+            if tracker:
+                tracker.log({"test/log_loss": loss})
+
+    PREDICTIONS_DIR.mkdir(parents=True, exist_ok=True)
+    out = PREDICTIONS_DIR / f"{name}-test.csv"
+    proba.to_csv(out, index_label="sequence_id")
+    print(
+        f"predictions for {len(proba)} test sequences -> {out} "
+        f"({(time.time() - started) / 60:.1f} min)",
+        flush=True,
     )
+    if loss is not None:
+        print("=" * 60)
+        print(f"FINAL test Log Loss [{name}-test]: {loss:.4f}")
+        print("(final evaluation only — do not tune against this number)")
+        print("=" * 60)
+    return {"path": out, "log_loss": loss}
+
+
+def generate(
+    model: NextEventModel,
+    name: str,
+    df: pd.DataFrame,
+    *,
+    steps: int,
+    n_samples: int = 10,
+    n_val_sequences: int = 500,
+    seed: int = SEED,
+    track: bool = True,
+    project: str = WANDB_PROJECT,
+) -> dict:
+    """A validation run of ``model`` as a generator, plus the rollout analysis
+    on its held-out prefixes: ``n_samples`` continuations of ``steps`` events
+    sampled from every held-out prefix and scored against the real ones
+    (``gen/*``). Returns ``{"generated", "real", "examples", "diagnostics",
+    "val"}``.
+    """
+    check_rollable(model)  # before training, not after an hour of it
+    config = run_config(model, df, n_val_sequences, seed)
+    print(f"training {name} on {df['sequence_id'].nunique()} sequences ...", flush=True)
+    started = time.time()
+    with tracked(model, name, config, track=track, project=project) as tracker:
+        result = run(model, df=df, n_val_sequences=n_val_sequences, seed=seed)
+        log_run(tracker, model, result)
+        val = report_run(name, started, result)
+
+        prefixes, real = split_prefixes(result["splits"]["val"], steps, seed=seed)
+        print(
+            f"rolling out {n_samples} x {steps} events from "
+            f"{prefixes['sequence_id'].nunique()} held-out prefixes ...",
+            flush=True,
+        )
+        generated = rollout(
+            model, prefixes, steps=steps, n_samples=n_samples, seed=seed
+        )
+        examples = example_table(prefixes, generated, real)
+        diagnostics = generation_diagnostics(generated, real)
+        if tracker:
+            tracker.log({f"gen/{key}": value for key, value in diagnostics.items()})
+            tracker.log({"gen/examples": examples})
+
+    print(
+        "generation diagnostics:",
+        json.dumps({key: round(value, 4) for key, value in diagnostics.items()}),
+    )
+    for _, row in examples.head(3).iterrows():
+        pad = " " * len(row["sequence_id"])
+        print(f"{row['sequence_id']} | prefix: {row['prefix']}")
+        print(f"{pad} | real:    {row['real']}")
+        for sample in range(min(2, n_samples)):
+            print(f"{pad} | sample {sample}: {row[f'generated_{sample}']}")
+    return {
+        "generated": generated,
+        "real": real,
+        "examples": examples,
+        "diagnostics": diagnostics,
+        "val": val,
+    }
 
 
 # --- hyperparameter tuning ---
@@ -530,8 +660,10 @@ def tune(
 
 # --- cli ---
 def main(argv: list[str] | None = None) -> None:
-    """CLI: train one model (validation mode) or run the final test protocol."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    """CLI: one validation run, a tuning study, the rollout analysis, or the final protocol."""
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--model", default="catboost", help="see make_model()")
     parser.add_argument(
         "--name",
@@ -567,6 +699,20 @@ def main(argv: list[str] | None = None) -> None:
         help="wandb project to log to (e.g. eventflow-tuning for sweeps)",
     )
     parser.add_argument(
+        "--rollout",
+        type=int,
+        default=0,
+        metavar="N",
+        help="generative analysis: after the validation run, sample N-event "
+        "continuations from every held-out prefix and score them against the real ones",
+    )
+    parser.add_argument(
+        "--samples",
+        type=int,
+        default=10,
+        help="with --rollout: continuations sampled per held-out prefix",
+    )
+    parser.add_argument(
         "--test",
         action="store_true",
         help="final protocol: fit on all training sequences and predict the "
@@ -582,47 +728,25 @@ def main(argv: list[str] | None = None) -> None:
 
     model = make_model(args.model, **json.loads(args.params))
     name = args.name or args.model
+    track, project = not args.no_track, args.project
 
     if args.test:
         if args.subsample is not None:
             raise SystemExit("--subsample makes no sense with --test")
-        test_name = f"{name}-test"
-        config = {
-            "protocol": "test",
-            "model": args.model,
-            "params": model.config,
-            "seed": args.seed,
-        }
-        tracker = None if args.no_track else tracker_start(test_name, config)
-        if tracker:
-            model.logger = lambda payload, step: tracker.log(payload, step=step)
-
-        histories, test = load_histories(), pd.read_csv(TEST_DATA_PATH)
-        print(
-            f"final protocol [{name}]: fitting on {histories['sequence_id'].nunique()} "
-            f"sequences, predicting {test['sequence_id'].nunique()} test prefixes ...",
-            flush=True,
+        if args.rollout:
+            raise SystemExit(
+                "--rollout starts from held-out training prefixes; it does not apply to --test"
+            )
+        predict_test(
+            model,
+            name,
+            load_histories(),
+            pd.read_csv(TEST_DATA_PATH),
+            score=args.score_test,
+            seed=args.seed,
+            track=track,
+            project=project,
         )
-        t0 = time.time()
-        proba = run_test(model, histories, test, seed=args.seed)
-        print(f"done in {(time.time() - t0) / 60:.1f} min", flush=True)
-
-        PREDICTIONS_DIR.mkdir(parents=True, exist_ok=True)
-        out = PREDICTIONS_DIR / f"{test_name}.csv"
-        proba.to_csv(out, index_label="sequence_id")
-        print(f"predictions for {len(proba)} test sequences -> {out}")
-
-        if args.score_test:
-            loss = score_test(proba)
-            if tracker:
-                tracker.log({"test/log_loss": loss})
-                tracker.finish()
-            print("=" * 60)
-            print(f"FINAL test Log Loss [{test_name}]: {loss:.4f}")
-            print("(final evaluation only — do not tune against this number)")
-            print("=" * 60)
-        elif tracker:
-            tracker.finish()
         return
 
     df = load_histories()
@@ -631,7 +755,19 @@ def main(argv: list[str] | None = None) -> None:
         df = df[df["sequence_id"].isin(keep)].reset_index(drop=True)
         print(f"subsampled to {len(keep)} sequences", flush=True)
 
-    if args.tune:
+    if args.rollout:
+        generate(
+            model,
+            name,
+            df,
+            steps=args.rollout,
+            n_samples=args.samples,
+            n_val_sequences=args.n_val_sequences,
+            seed=args.seed,
+            track=track,
+            project=project,
+        )
+    elif args.tune:
         tune(
             args.model,
             df,
@@ -640,21 +776,20 @@ def main(argv: list[str] | None = None) -> None:
             seed=args.seed,
             storage=args.storage,
             n_val_sequences=args.n_val_sequences,
-            track=not args.no_track,
-            project=args.project,
+            track=track,
+            project=project,
             fixed=json.loads(args.params),
         )
-        return
-
-    train(
-        model,
-        name,
-        df,
-        n_val_sequences=args.n_val_sequences,
-        seed=args.seed,
-        track=not args.no_track,
-        project=args.project,
-    )
+    else:
+        train(
+            model,
+            name,
+            df,
+            n_val_sequences=args.n_val_sequences,
+            seed=args.seed,
+            track=track,
+            project=project,
+        )
 
 
 if __name__ == "__main__":

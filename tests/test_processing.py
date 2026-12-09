@@ -6,7 +6,6 @@ from sklearn.exceptions import NotFittedError
 from eventflow.processing import (
     HISTORY_GROUPS,
     DataProcessor,
-    add_expert_features,
     add_history_features,
     build_inputs,
     embedding_processor,
@@ -34,53 +33,6 @@ def test_column_detection_by_dtype():
         "object",
         "category",
     }
-
-
-def test_expert_features_use_only_current_and_previous_events(train_df):
-    original = train_df.copy(deep=True)
-    result = add_expert_features(train_df)
-
-    assert pd.isna(result.loc[0, "time_since_last_event"])
-    assert pd.isna(result.loc[4, "time_since_last_event"])
-    assert result.loc[1, "time_since_last_event"] == 1.5
-    assert result.loc[5, "time_since_last_event"] == 1.0
-    assert pd.isna(result.loc[0, "previous_event_type"])
-    assert result.loc[1, "previous_event_type"] == "LOAD"
-    assert pd.isna(result.loc[4, "previous_event_type"])
-    assert result.loc[5, "previous_event_type"] == "WARN"
-    assert result.loc[2, "previous_subsystem"] == "Power"
-    assert result.loc[0, "temperature_probe_gap"] == pytest.approx(0.1)
-    assert result.loc[3, "vibration_probe_gap"] == pytest.approx(0.2)
-    pd.testing.assert_frame_equal(train_df, original)
-
-
-def test_expert_features_sort_interleaved_histories_and_restore_row_order():
-    df = pd.DataFrame(
-        {
-            "sequence_id": ["B", "A", "B", "A"],
-            "event_index": [1, 1, 0, 0],
-            "timestamp": [20.0, 5.0, 10.0, 2.0],
-            "event_type": ["B1", "A1", "B0", "A0"],
-        },
-        index=[10, 10, 11, 11],
-    )
-
-    result = add_expert_features(df)
-
-    assert result.index.tolist() == df.index.tolist()
-    assert result["sequence_id"].tolist() == df["sequence_id"].tolist()
-    assert result["time_since_last_event"].tolist()[:2] == [10.0, 3.0]
-    assert result["time_since_last_event"].iloc[2:].isna().all()
-    assert result["previous_event_type"].tolist()[:2] == ["B0", "A0"]
-    assert result["previous_event_type"].iloc[2:].isna().all()
-
-
-def test_expert_features_are_optional_and_handle_missing_columns():
-    df = pd.DataFrame({"value": [1.0, 2.0]})
-
-    assert add_expert_features(df).equals(df)
-    processor = DataProcessor(features="expert")
-    assert list(processor.fit_transform(df).columns) == ["value"]
 
 
 def _history_df() -> pd.DataFrame:
@@ -212,7 +164,6 @@ def test_numerical_imputers_produce_complete_consistent_outputs(
 ):
     processor = DataProcessor(
         numerical_imputer=imputer,
-        features="expert",
         drop_columns=["sequence_id"],
     )
 
@@ -412,7 +363,6 @@ def test_training_empty_columns_are_dropped_consistently(train_df, validation_df
         ({"scaler": "bad"}, "scaler"),
         ({"categorical_imputer": "bad"}, "categorical imputer"),
         ({"categorical_encoder": "bad"}, "categorical encoder"),
-        ({"features": "bad"}, "features"),
     ],
 )
 def test_invalid_configuration_raises_clear_errors(train_df, kwargs, match):

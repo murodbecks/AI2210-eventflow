@@ -49,40 +49,6 @@ PROBE_PAIRS: dict[str, tuple[str, str]] = {
 }
 
 
-def add_expert_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Add past-only features, sorting histories and restoring the input row order.
-
-    History is limited to the supplied DataFrame. For within-sequence splits,
-    include earlier rows as context or generate these features before splitting.
-    """
-    result = df.copy()
-    order = None
-    if "sequence_id" in result.columns:
-        time_column = next(
-            (column for column in ["event_index", "timestamp"] if column in result),
-            None,
-        )
-        if time_column is not None:
-            order = np.lexsort(
-                (result[time_column].to_numpy(), result["sequence_id"].to_numpy())
-            )
-            result = result.iloc[order].copy()
-
-        groups = result.groupby("sequence_id", sort=False)
-        if "timestamp" in result.columns:
-            result["time_since_last_event"] = groups["timestamp"].diff()
-        if "event_type" in result.columns:
-            result["previous_event_type"] = groups["event_type"].shift()
-        if "subsystem" in result.columns:
-            result["previous_subsystem"] = groups["subsystem"].shift()
-
-    for feature, (primary, probe) in PROBE_PAIRS.items():
-        if {primary, probe}.issubset(result.columns):
-            result[feature] = (result[primary] - result[probe]).abs()
-
-    return result if order is None else result.iloc[np.argsort(order)]
-
-
 # Sensor measurement columns (the real data has all 16; tests use a subset).
 SENSOR_COLUMNS: tuple[str, ...] = (
     "load_reading",
@@ -363,7 +329,6 @@ class DataProcessor(BaseEstimator, TransformerMixin):
             "most_frequent", "constant", "none"
         ] = "most_frequent",
         categorical_encoder: Literal["one_hot", "ordinal", "none"] = "one_hot",
-        features: Literal["none", "expert"] = "none",
         numeric_columns: list[str] | None = None,
         categorical_columns: list[str] | None = None,
         drop_columns: list[str] | None = None,
@@ -375,7 +340,6 @@ class DataProcessor(BaseEstimator, TransformerMixin):
         self.scaler = scaler
         self.categorical_imputer = categorical_imputer
         self.categorical_encoder = categorical_encoder
-        self.features = features
         self.numeric_columns = numeric_columns
         self.categorical_columns = categorical_columns
         self.drop_columns = drop_columns
@@ -384,14 +348,7 @@ class DataProcessor(BaseEstimator, TransformerMixin):
     def _prepare_features(self, df: pd.DataFrame) -> pd.DataFrame:
         if not isinstance(df, pd.DataFrame):
             raise TypeError("DataProcessor expects a pandas DataFrame.")
-
-        result = df.copy()
-        if self.features == "expert":
-            result = add_expert_features(result)
-        elif self.features != "none":
-            raise ValueError(f"Unsupported features option: {self.features}")
-
-        return _normalize_missing_values(result)
+        return _normalize_missing_values(df)
 
     def _resolve_columns(self, df: pd.DataFrame) -> None:
         requested_drops = list(self.drop_columns or [])

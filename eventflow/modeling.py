@@ -92,7 +92,11 @@ class NextEventModel(ABC):
 
 # --- baselines ---
 class MarginalModel(NextEventModel):
-    """Predict the training event-frequency distribution for every row (~2.64)."""
+    """Predict the training event-frequency distribution for every row.
+
+    About 2.2 validation Log Loss on this data. The spec's uniform 1/14
+    baseline (~2.64) is weaker: it is ln(14).
+    """
 
     def fit(self, histories, eval_histories=None):
         y = next_event_type(histories).dropna()
@@ -147,9 +151,10 @@ class CatBoostNextEvent(NextEventModel):
     identities of the last ``n_lags`` events and every history feature group;
     see :func:`eventflow.processing.build_inputs`). ``MultiClass`` loss *is*
     multiclass Log Loss, the project metric, and CatBoost handles NaN and
-    categorical splits natively, so the frame goes in as built. The first
-    ``skip_first`` events of a sequence are context only. Extra keyword
-    arguments go to :class:`CatBoostClassifier` (e.g. ``task_type="GPU"``).
+    categorical splits natively, so the frame goes in as built — except that
+    a missing category has to be a string (CatBoost rejects pandas' ``NA``).
+    The first ``skip_first`` events of a sequence are context only. Extra
+    keyword arguments go to :class:`CatBoostClassifier` (e.g. ``task_type="GPU"``).
     """
 
     def __init__(
@@ -199,6 +204,8 @@ class CatBoostNextEvent(NextEventModel):
                 self, "classes_", None
             ),  # pin per-class columns once fitted
         )
+        for column in get_categorical_column_names(frame):
+            frame[column] = frame[column].fillna("")
         return frame.drop(columns=LAYOUT_COLUMNS)
 
     def _labeled_transitions(
@@ -499,10 +506,10 @@ class MLPNextEvent(NextEventModel, nn.Module):
         if not holdout_batches:  # keep early stopping functional without eval data
             holdout_batches = [((x_cat[:1024], x_num[:1024]), target[:1024])]
 
-        # The network, once the input sizes are known.
-        sizes = [
-            len(values) for values in self.processor_.categorical_encoder_.categories_
-        ]
+        # The network, once the input sizes are known (no embeddings when the
+        # inputs hold no categorical column).
+        categories = getattr(self.processor_.categorical_encoder_, "categories_", [])
+        sizes = [len(values) for values in categories]
         dims = [32 if size > 10 else 8 for size in sizes]
         self.embeddings = nn.ModuleList(
             [nn.Embedding(size + 1, dim) for size, dim in zip(sizes, dims)]
@@ -662,8 +669,13 @@ class _SequenceModel(NextEventModel, nn.Module):
             target = torch.from_numpy(np.r_[target, IGNORE_INDEX])
         return codes, nums, lengths, target
 
-    def _training_batches(self, frame) -> list:
-        codes, nums, lengths, target = self._sequences(frame, next_event_type(frame))
+    def _training_batches(self, frame, histories) -> list:
+        """Padded ``(inputs, target)`` batches over ``frame``, the sorted input
+        frame of ``histories``. The targets come from the raw histories, so the
+        input frame need not carry ``event_type`` itself."""
+        codes, nums, lengths, target = self._sequences(
+            frame, next_event_type(histories).reindex(frame.index)
+        )
         return [
             (inputs, batch_target)
             for _, inputs, batch_target in _sequence_batches(
@@ -678,12 +690,15 @@ class _SequenceModel(NextEventModel, nn.Module):
         self.processor_ = embedding_processor(add_missing_indicators=True).fit(
             frame.drop(columns=LAYOUT_COLUMNS)
         )
-        train = self._training_batches(frame)
+        train = self._training_batches(frame, histories)
         holdout = train[:1]  # keeps early stopping functional without eval data
         if eval_histories is not None:
-            holdout = self._training_batches(self._frame(eval_histories)[0])
+            eval_frame = self._frame(eval_histories)[0]
+            holdout = self._training_batches(eval_frame, eval_histories)
 
-        categories = self.processor_.categorical_encoder_.categories_
+        categories = getattr(
+            self.processor_.categorical_encoder_, "categories_", []
+        )  # empty when the inputs hold no categorical column
         self._build(
             [len(values) + 1 for values in categories],
             len(self.processor_.numeric_columns_)

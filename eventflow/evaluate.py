@@ -111,7 +111,8 @@ def validation_report(
     if sequence_ids is not None and positions is not None:
         seq = pd.Series(np.asarray(sequence_ids))[scored].reset_index(drop=True)
         pos = pd.Series(np.asarray(positions))[scored].reset_index(drop=True)
-        is_last = pos == (pos.groupby(seq).transform("max") - 1)
+        # `pos` holds scored rows only: its maximum is each sequence's final transition.
+        is_last = pos == pos.groupby(seq).transform("max")
         report["log_loss_last"] = multiclass_log_loss(y[is_last], p[is_last], classes)
         report["n_last"] = int(is_last.sum())
     main = (

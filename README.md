@@ -25,7 +25,7 @@ We use `uv` to manage the Python environment and dependencies. If you don't have
 4. **Run things:**
    Prefix commands with `uv run` to use the project environment — no need to activate anything manually:
    ```bash
-   uv run python scripts/your_script.py
+   uv run python -m eventflow.main --help   # the training / evaluation CLI
    uv run jupyter lab
    ```
    If you prefer activating the venv the classic way: `source .venv/bin/activate`.
@@ -54,7 +54,7 @@ histories; `eventflow/evaluate.py` is the metrics library. Train from the CLI:
 
 ```bash
 uv run python -m eventflow.main --model catboost                      # validation experiment, tracked to wandb
-uv run python -m eventflow.main --model marginal                      # baseline check (~2.64)
+uv run python -m eventflow.main --model marginal                      # baseline: ~2.2 (the spec's uniform 1/14 is ln 14 ≈ 2.64)
 uv run python -m eventflow.main --model catboost --test               # final: test predictions
 uv run python -m eventflow.main --model catboost --test --score-test  # + final test Log Loss
 ```
@@ -70,6 +70,19 @@ causality.
 
 Tune a model with `--tune N` (Optuna over `SEARCH_SPACES` in `main.py`; each trial
 is a wandb run in the group named by `--name`, e.g. `gru-tune-00`).
+
+**Generative analysis.** `eventflow/rollout.py` turns a next-event model into a
+generator: after the validation run, `--rollout N` samples continuations of `N`
+events from every held-out prefix (several per prefix, `--samples`) and scores
+them against the real continuations (`gen/*` in wandb): three Jensen-Shannon
+divergences (event, bigram, trigram frequencies) and two diversity numbers. A
+generated event carries only its type, so the generator's `inputs` must do
+without per-event fields, sensors and timestamps:
+
+```bash
+uv run python -m eventflow.main --model transformer --rollout 30 --samples 10 \
+    --params '{"inputs": ["lags", "window_shares", "streaks"]}' --name transformer-gen
+```
 
 Model selection happens on validation only; the test labels are final
 evaluation, read only through `--score-test`. Runs are tracked to wandb

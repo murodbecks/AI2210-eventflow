@@ -389,3 +389,16 @@ class TestSequenceModels:
         assert learning_rates == sorted(learning_rates[:4]) + sorted(
             learning_rates[4:], reverse=True
         )
+
+
+def test_gru_sensor_cleaning_adds_flags_and_keeps_contract(event_df):
+    model = _tiny("gru", spike_k=3, spike_fill="last", fill="ewma").fit(event_df)
+    columns = set(model.processor_.feature_columns_in_)
+    assert "was_spike_temperature_reading" in columns
+    assert "was_blank_temperature_reading" in columns
+    assert model.config["spike_k"] == 3 and model.config["fill"] == "ewma"
+    proba = model.predict_proba(event_df)
+    assert proba.index.equals(event_df.index)
+    assert np.allclose(proba.sum(axis=1), 1.0)
+    clipped = _tiny("gru", clip=0.01).fit(event_df)
+    assert not any(c.startswith("was_") for c in clipped.processor_.feature_columns_in_)

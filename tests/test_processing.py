@@ -6,6 +6,7 @@ from sklearn.exceptions import NotFittedError
 from eventflow.processing import (
     HISTORY_GROUPS,
     DataProcessor,
+    SensorCleaner,
     add_history_features,
     build_inputs,
     embedding_processor,
@@ -434,3 +435,99 @@ class TestBuildInputs:
         )
         past = ((df["sequence_id"] == "S0") & (df["event_index"] < 2)).to_numpy()
         pd.testing.assert_frame_equal(before[past], after[past])
+
+
+def _smooth_sensor_df(n_sequences=3, length=30, noise=0.05, seed=0):
+    """Two stationary noisy sensors, shuffled rows; ``load_reading`` has a blank."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for s in range(n_sequences):
+        for t in range(length):
+            rows.append(
+                {
+                    "sequence_id": f"S{s}",
+                    "event_index": t,
+                    "load_reading": 0.5 + rng.normal(0, noise),
+                    "temperature_reading": 1.0 + rng.normal(0, noise),
+                }
+            )
+    df = pd.DataFrame(rows)
+    df.loc[(df.sequence_id == "S0") & (df.event_index == 5), "load_reading"] = np.nan
+    return df.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+
+
+def _at(df, sequence, t):
+    return df[(df.sequence_id == sequence) & (df.event_index == t)].iloc[0]
+
+
+class TestSensorCleaner:
+    def _with_spike(self):
+        df = _smooth_sensor_df()
+        row = (df.sequence_id == "S1") & (df.event_index == 12)
+        df.loc[row, "load_reading"] = 50.0
+        return df
+
+    @pytest.mark.parametrize("spike_fill", ["median", "last", "ewma"])
+    def test_replaces_only_spikes_and_flags_them(self, spike_fill):
+        df = self._with_spike()
+        out = SensorCleaner(spike_k=5, spike_fill=spike_fill).fit(df).transform(df)
+        assert out.index.equals(df.index)  # input row order restored
+        spike = _at(out, "S1", 12)
+        assert spike["was_spike_load_reading"] == 1.0
+        assert spike["load_reading"] < 2  # no longer the planted 50
+        if spike_fill == "last":
+            assert spike["load_reading"] == _at(df, "S1", 11)["load_reading"]
+        # a reading that was already missing stays missing and unflagged
+        blank = _at(out, "S0", 5)
+        assert np.isnan(blank["load_reading"])
+        assert blank["was_spike_load_reading"] == 0.0
+        assert out["was_spike_load_reading"].sum() == 1
+        assert out["was_spike_temperature_reading"].sum() == 0
+
+    def test_decisions_use_only_past_readings(self):
+        df = self._with_spike()
+        cleaner = SensorCleaner(spike_k=5, spike_fill="ewma", fill="ewma").fit(df)
+        future = df.copy()
+        future.loc[future.event_index > 12, "load_reading"] = 1000.0
+        a, b = cleaner.transform(df), cleaner.transform(future)
+        early = df.event_index <= 12
+        pd.testing.assert_frame_equal(a[early], b[early])
+
+    def test_thresholds_come_from_fit_rows_only(self):
+        calm, noisy = _smooth_sensor_df(noise=0.001), _smooth_sensor_df(noise=0.5)
+        flagged = SensorCleaner(spike_k=5).fit(calm).transform(noisy)
+        own = SensorCleaner(spike_k=5).fit(noisy).transform(noisy)
+        assert flagged["was_spike_load_reading"].sum() > 0
+        assert (
+            own["was_spike_load_reading"].sum()
+            < flagged["was_spike_load_reading"].sum()
+        )
+
+    def test_clip_caps_at_training_quantiles_and_keeps_blanks(self):
+        df = self._with_spike()
+        out = SensorCleaner(clip=0.05).fit(df).transform(df)
+        assert out["load_reading"].max() < 50
+        assert np.isnan(_at(out, "S0", 5)["load_reading"])
+        assert not any(c.startswith("was_") for c in out)
+
+    def test_fill_last_uses_the_previous_reading_of_the_same_sequence(self):
+        df = _smooth_sensor_df()
+        cleaner = SensorCleaner(fill="last").fit(df)
+        out = cleaner.transform(df)
+        assert out.index.equals(df.index)
+        filled = _at(out, "S0", 5)
+        assert filled["load_reading"] == _at(df, "S0", 4)["load_reading"]
+        assert filled["was_blank_load_reading"] == 1.0
+        assert out["was_blank_load_reading"].sum() == 1
+        assert set(cleaner.flag_columns) == {
+            "was_blank_load_reading",
+            "was_blank_temperature_reading",
+        }
+
+    def test_off_is_a_no_op(self):
+        df = self._with_spike()
+        assert SensorCleaner().fit(df).transform(df) is df
+
+    def test_rejects_unknown_fill(self):
+        with pytest.raises(ValueError):
+            SensorCleaner(fill="mean")

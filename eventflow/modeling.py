@@ -33,6 +33,7 @@ from torch import nn
 from eventflow.processing import (
     LAYOUT_COLUMNS,
     DataProcessor,
+    SensorCleaner,
     build_inputs,
     embedding_processor,
     get_categorical_column_names,
@@ -612,8 +613,13 @@ class _SequenceModel(NextEventModel, nn.Module):
         weight_decay,
         schedule,
         grad_clip,
+        fill="median",
+        spike_k=0.0,
+        spike_fill="median",
+        clip=0.0,
     ):
         super().__init__()
+        self.cleaner = SensorCleaner(spike_k, spike_fill, clip, fill)
         self.inputs, self.n_lags, self.window_sizes = (
             tuple(inputs),
             n_lags,
@@ -635,20 +641,30 @@ class _SequenceModel(NextEventModel, nn.Module):
             "weight_decay": weight_decay,
             "schedule": schedule,
             "grad_clip": grad_clip,
+            "fill": fill,
+            "spike_k": spike_k,
+            "spike_fill": spike_fill,
+            "clip": clip,
         }
         self.processor_: DataProcessor | None = None
 
     def _frame(self, histories):
         """The input frame sorted by (sequence, event), plus the sort order."""
-        return sorted_events(
+        cleaned = self.cleaner.transform(histories)
+        frame, order = sorted_events(
             build_inputs(
-                histories,
+                cleaned,
                 self.inputs,
                 n_lags=self.n_lags,
                 window_sizes=self.window_sizes,
                 classes=self.classes_,
             )
         )
+        flags = self.cleaner.flag_columns if self.cleaner.active else []
+        if flags:  # cleaning flags ride along (build_inputs drops them)
+            frame = frame.copy()
+            frame[flags] = cleaned[flags].to_numpy()[order]
+        return frame, order
 
     def _build(self, cat_sizes, n_num, n_classes):
         raise NotImplementedError
@@ -685,6 +701,7 @@ class _SequenceModel(NextEventModel, nn.Module):
 
     def fit(self, histories, eval_histories=None):
         self.classes_ = sorted(next_event_type(histories).dropna().unique().tolist())
+        self.cleaner.fit(histories)
         frame, _ = self._frame(histories)
         # Standardization from the training rows only; missing numerics get a flag.
         self.processor_ = embedding_processor(add_missing_indicators=True).fit(
@@ -769,6 +786,10 @@ class GRUNextEvent(_SequenceModel):
         weight_decay: float = 1e-4,
         schedule: str = "constant",
         grad_clip: float = 0.0,
+        fill: str = "median",
+        spike_k: float = 0.0,
+        spike_fill: str = "median",
+        clip: float = 0.0,
     ):
         if "lags" in inputs:
             raise ValueError(
@@ -792,6 +813,10 @@ class GRUNextEvent(_SequenceModel):
             weight_decay,
             schedule,
             grad_clip,
+            fill,
+            spike_k,
+            spike_fill,
+            clip,
         )
         self.config |= {
             "hidden": hidden,
@@ -868,6 +893,10 @@ class TransformerNextEvent(_SequenceModel):
         weight_decay: float = 1e-4,
         schedule: str = "constant",
         grad_clip: float = 0.0,
+        fill: str = "median",
+        spike_k: float = 0.0,
+        spike_fill: str = "median",
+        clip: float = 0.0,
     ):
         if numeric_tokens not in ("linear", "bins", "patch"):
             raise ValueError(
@@ -896,6 +925,10 @@ class TransformerNextEvent(_SequenceModel):
             weight_decay,
             schedule,
             grad_clip,
+            fill,
+            spike_k,
+            spike_fill,
+            clip,
         )
         self.config |= {
             "d_model": d_model,

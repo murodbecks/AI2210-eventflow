@@ -1,5 +1,6 @@
 """Leakage-safe, configurable preprocessing for EventFlow event records."""
 
+import warnings
 from typing import Literal
 
 import numpy as np
@@ -225,6 +226,141 @@ def sorted_events(df: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
     codes = pd.factorize(df["sequence_id"], sort=False)[0]
     order = np.lexsort((df["event_index"].to_numpy(), codes))
     return df.iloc[order], order
+
+
+SPIKE_WINDOW = 5  # a reading is compared with its sequence's last 5 readings
+SENSOR_FILLS = ("median", "last", "ewma")
+EWMA_ALPHA = 0.3
+
+
+class SensorCleaner:
+    """Past-only sensor cleaning fitted on training histories (EDA 3, report §5.3).
+
+    ``spike_k`` > 0 marks a reading as a spike when it lies more than
+    ``spike_k`` typical steps from the median of its sequence's previous
+    ``SPIKE_WINDOW`` readings (typical step: robust spread, 1.4826 x MAD, of
+    event-to-event changes in the training rows). Spikes are replaced by the
+    sensor's training median, the sequence's last valid reading (``"last"``)
+    or its EWMA (``"ewma"``), both over past readings only, and flagged in
+    ``was_spike_<sensor>``. Readings that were already missing stay missing.
+
+    ``clip`` > 0 caps each sensor at its training ``clip`` / ``1 - clip``
+    quantiles. ``fill`` ``"last"`` / ``"ewma"`` fills missing readings from
+    the sequence's own past and flags them in ``was_blank_<sensor>``; a
+    sequence's first blanks stay missing (the processor's training median).
+    With everything off, ``transform`` returns its input unchanged.
+    """
+
+    def __init__(
+        self,
+        spike_k: float = 0.0,
+        spike_fill: str = "median",
+        clip: float = 0.0,
+        fill: str = "median",
+    ):
+        if spike_fill not in SENSOR_FILLS or fill not in SENSOR_FILLS:
+            raise ValueError(f"spike_fill and fill must be one of {SENSOR_FILLS}")
+        self.spike_k, self.spike_fill, self.clip, self.fill = (
+            spike_k,
+            spike_fill,
+            clip,
+            fill,
+        )
+
+    @property
+    def active(self) -> bool:
+        return bool(self.spike_k or self.clip or self.fill != "median")
+
+    @property
+    def flag_columns(self) -> list[str]:
+        spikes = [f"was_spike_{column}" for column in self.step_]
+        blanks = [f"was_blank_{column}" for column in self.sensors_]
+        return spikes + (blanks if self.fill != "median" else [])
+
+    @staticmethod
+    def _past(values: pd.Series, sequences: pd.Series, how: str) -> np.ndarray:
+        """Per-sequence last valid value (``"last"``) or EWMA up to each row."""
+        by_sequence = values.groupby(sequences, sort=False)
+        if how == "last":
+            return by_sequence.ffill().to_numpy()
+        return by_sequence.transform(
+            lambda v: v.ewm(alpha=EWMA_ALPHA, ignore_na=True).mean()
+        ).to_numpy()
+
+    def _spikes(self, events: pd.DataFrame, column: str) -> np.ndarray:
+        """Spike mask of ``column`` over ``events`` sorted by (sequence, event)."""
+        by_sequence = events.groupby("sequence_id", sort=False)[column]
+        past = np.column_stack(
+            [by_sequence.shift(i) for i in range(1, SPIKE_WINDOW + 1)]
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN past
+            median = np.nanmedian(past, axis=1)
+        # NaN distances (no past yet, or a missing reading) never count.
+        return (
+            np.abs(events[column].to_numpy() - median)
+            > self.spike_k * self.step_[column]
+        )
+
+    def _replace_spikes(self, events: pd.DataFrame) -> pd.DataFrame:
+        for column in self.step_:
+            spike = self._spikes(events, column)
+            events[f"was_spike_{column}"] = spike.astype(float)
+            if not spike.any():
+                continue
+            if self.spike_fill == "median":
+                past = np.full(len(events), np.nan)
+            else:
+                blanked = events[column].mask(spike)
+                past = self._past(blanked, events["sequence_id"], self.spike_fill)
+            value = np.where(np.isnan(past), self.median_[column], past)
+            events[column] = np.where(spike, value, events[column].to_numpy())
+        return events
+
+    def fit(self, histories: pd.DataFrame) -> "SensorCleaner":
+        self.sensors_ = [column for column in SENSOR_COLUMNS if column in histories]
+        events, _ = sorted_events(histories)
+        events = events.copy()
+        self.step_: dict[str, float] = {}
+        self.median_: dict[str, float] = {}
+        if self.spike_k:
+            by_sequence = events.groupby("sequence_id", sort=False)
+            for column in self.sensors_:
+                diffs = by_sequence[column].diff().to_numpy()
+                diffs = diffs[np.isfinite(diffs)]
+                step = 1.4826 * np.median(np.abs(diffs - np.median(diffs)))
+                if step > 0:
+                    self.step_[column] = float(step)
+            for column in self.step_:
+                kept = events[column].mask(self._spikes(events, column))
+                self.median_[column] = float(kept.median())
+            events = self._replace_spikes(events)
+        self.limits_: dict[str, tuple[float, float]] = {}
+        if self.clip:
+            for column in self.sensors_:
+                values = events[column].to_numpy(dtype=float)
+                low, high = np.nanquantile(values, [self.clip, 1 - self.clip])
+                self.limits_[column] = (float(low), float(high))
+        return self
+
+    def transform(self, histories: pd.DataFrame) -> pd.DataFrame:
+        """``histories`` cleaned, rows in input order, plus the flag columns."""
+        if not self.active:
+            return histories
+        events, order = sorted_events(histories)
+        events = events.copy()
+        if self.spike_k:
+            events = self._replace_spikes(events)
+        for column, (low, high) in self.limits_.items():
+            events[column] = events[column].clip(low, high)  # NaN stays NaN
+        if self.fill != "median":
+            for column in self.sensors_:
+                blank = events[column].isna()
+                # Causal: row t sees readings 0..t of its own sequence only.
+                past = self._past(events[column], events["sequence_id"], self.fill)
+                events[f"was_blank_{column}"] = blank.astype(float)
+                events[column] = events[column].where(~blank, past)
+        return events.iloc[np.argsort(order)]
 
 
 def build_inputs(
